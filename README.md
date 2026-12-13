@@ -14,7 +14,7 @@ A fast local semantic filee search engine, `desktop` application launcher , and 
 Download the latest release binaries (`ctx-daemon`, `ctx-tui`), set up the default config, and enable the `systemd` user daemon:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hrkdev1/recall/main/install.sh| bash
+curl -fsSL https://raw.githubusercontent.com/hrkDev1/recall/refs/heads/main/install.sh | bash
 ```
 
 ## Requirements
