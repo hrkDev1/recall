@@ -76,7 +76,7 @@ ShellRoot {
 
     Socket {
         id: ctxSocket
-        path: "/tmp/ctx.sock"
+        path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/ctx.sock"
         connected: true
 
         parser: SplitParser {

@@ -15,7 +15,14 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const socketPath = "/tmp/ctx.sock"
+var socketPath = resolveSocketPath()
+
+func resolveSocketPath() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "ctx.sock")
+	}
+	return fmt.Sprintf("/tmp/ctx-%d.sock", os.Getuid())
+}
 
 type SearchRequest struct {
 	Action string      `json:"action,omitempty"`

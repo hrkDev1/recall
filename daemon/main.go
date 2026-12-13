@@ -23,12 +23,18 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const socketPath = "/tmp/ctx.sock"
-
 var (
+	socketPath = resolveSocketPath()
 	projectDir = resolveProjectDir()
 	pythonBin  = resolvePythonBin(projectDir)
 )
+
+func resolveSocketPath() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "ctx.sock")
+	}
+	return fmt.Sprintf("/tmp/ctx-%d.sock", os.Getuid())
+}
 
 func resolveProjectDir() string {
 	if env := os.Getenv("CTX_PROJECT_DIR"); env != "" {
@@ -45,13 +51,24 @@ func resolveProjectDir() string {
 			return dir
 		}
 	}
-	return "/home/recovery/recall"
+	if home, err := os.UserHomeDir(); err == nil {
+		dir := filepath.Join(home, ".ctx")
+		_ = os.MkdirAll(dir, 0o755)
+		return dir
+	}
+	return os.TempDir()
 }
 
 func resolvePythonBin(root string) string {
 	venvPy := filepath.Join(root, "ctx", "venv", "bin", "python")
 	if _, err := os.Stat(venvPy); err == nil {
 		return venvPy
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		installVenvPy := filepath.Join(home, ".local", "share", "recall", "venv", "bin", "python")
+		if _, err := os.Stat(installVenvPy); err == nil {
+			return installVenvPy
+		}
 	}
 	if py3, err := exec.LookPath("python3"); err == nil {
 		return py3
