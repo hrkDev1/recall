@@ -1,0 +1,13 @@
+
+# Local SQLite & vector indexes
+*.db
+*.db-shm
+*.db-wal
+vector
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/

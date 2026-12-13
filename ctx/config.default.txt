@@ -28,10 +28,22 @@ node_modules
 __pycache__
 .venv
 venv
+env
+site-packages
 target
 build
 dist
+out
+obj
+pkg
+vendor
 .cache
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.next
+.nuxt
+.svelte-kit
 AppData
 Program Files
 Library

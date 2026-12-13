@@ -81,13 +81,13 @@ type SearchRequest struct {
 }
 
 type SearchItem struct {
-	Type       string `json:"type"`
-	Title      string `json:"title"`
-	Sub        string `json:"sub"`
-	Path       string `json:"path"`
-	Exec       string `json:"exec"`
-	WorkDir    string `json:"work_dir,omitempty"`
-	Terminal   bool   `json:"terminal,omitempty"`
+	Type        string `json:"type"`
+	Title       string `json:"title"`
+	Sub         string `json:"sub"`
+	Path        string `json:"path"`
+	Exec        string `json:"exec"`
+	WorkDir     string `json:"work_dir,omitempty"`
+	Terminal    bool   `json:"terminal,omitempty"`
 	Icon        string `json:"icon,omitempty"`
 	DesktopID   string `json:"desktop_id,omitempty"`
 	DesktopPath string `json:"desktop_path,omitempty"`
@@ -218,12 +218,12 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 			strings.Contains(strings.ToLower(app.Comment), q) ||
 			strings.Contains(strings.ToLower(app.Keywords), q) {
 			addUnique(SearchItem{
-				Type:       "app",
-				Title:      app.Name,
-				Sub:        app.Comment,
-				Exec:       app.Exec,
-				WorkDir:    app.WorkDir,
-				Terminal:   app.Terminal,
+				Type:        "app",
+				Title:       app.Name,
+				Sub:         app.Comment,
+				Exec:        app.Exec,
+				WorkDir:     app.WorkDir,
+				Terminal:    app.Terminal,
 				Icon:        app.Icon,
 				DesktopID:   app.DesktopID,
 				DesktopPath: app.DesktopPath,
