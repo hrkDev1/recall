@@ -83,4 +83,7 @@ ctx/venv/bin/python -m ctx.cli init
   - `ctx query "<text>"` — search from the terminal (`--json` for JSON output, `--open <rank>` to open)
   - `ctx status` — show indexed file/chunk counts and DB/vector sizes
   - `ctx remove <path>` / `ctx clear` — remove a file or reset the index
- 
+
+## License
+
+MIT — see [LICENSE](LICENSE).
