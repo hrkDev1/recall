@@ -1,7 +1,10 @@
+
 name: Build and Release
 
 on:
   push:
+    branches:
+      - "**"
     tags:
       - "v*"
   workflow_dispatch:
@@ -38,6 +41,9 @@ jobs:
             daemon/go.sum
             ui/tui/go.sum
 
+      - name: Create build directory
+        run: mkdir -p dist
+
       - name: Build ctx-daemon
         working-directory: daemon
         env:
@@ -61,7 +67,7 @@ jobs:
           mkdir -p stage
           cp dist/ctx-daemon-${{ matrix.goos }}-${{ matrix.goarch }} stage/ctx-daemon
           cp dist/ctx-tui-${{ matrix.goos }}-${{ matrix.goarch }} stage/ctx-tui
-          cp ctx/config.default.txt stage/config.default.txt
+          cp config.default.txt stage/config.default.txt
           cp -r ui/quickshell stage/quickshell
           tar -czf ${{ env.APP_NAME }}-${{ github.ref_name }}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz -C stage .
 
@@ -99,6 +105,7 @@ jobs:
   publish-release:
     name: Create GitHub Release
     needs: [build-go, build-python]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
     steps:
