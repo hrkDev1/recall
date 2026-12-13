@@ -2,6 +2,18 @@
 
 A fast local semantic filee search engine, `desktop` application launcher , and system utility runner for linux, Powered by a go daemon , hybrid SQLITE FTS5 + vector search , a bubbletea tui and a quick shell overlay 
 
+## Screenshots
+
+### Instant App & Command Launcher
+Browsing installed `.desktop` applications with metadata preview (`Desktop ID`, `Categories`, `Exec`, and running state):
+
+![Instant App Launcher](assets/tui-instant-apps.png)
+
+### Semantic Document Search
+Hybrid FTS5 + vector search across indexed PDFs and documents (even with typos like `stratergies`), showing matched passages in the preview pane:
+
+![Semantic Document Search](assets/tui-semantic-search.png)
+
 ## Features
 
 **Hyprid search**: combines sqlite fts5 exact keyword maching with dense vector embeddings (`all-MiniLM-L6-v2`) using RRF
