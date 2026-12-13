@@ -1,0 +1,2 @@
+Service worker crashed during database migration with fault code ERR_WAL_LOCK_9042.
+Restarting the SQLite connection pool resolved the deadlock after 15 seconds.

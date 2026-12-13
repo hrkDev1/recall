@@ -1,0 +1,7 @@
+typer
+rich
+fastembed
+numpy
+onnxruntime
+python-docx
+pymupdf 

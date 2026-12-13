@@ -1,0 +1,60 @@
+# ~/.ctx/config.txt - One item per line. Lines starting with # are ignored.
+
+[watch]
+~/Documents
+~/Downloads
+~/Desktop
+~/notes
+
+[exclude_ext]
+.exe
+.dll
+.so
+.dmg
+.iso
+.bin
+.zip
+.tar
+.gz
+.db
+.sqlite
+.crdownload
+.part
+.tmp
+
+[ignore_dirs]
+.git
+node_modules
+__pycache__
+.venv
+venv
+target
+build
+dist
+.cache
+AppData
+Program Files
+Library
+SteamLibrary
+
+[ignore_files]
+package-lock.json
+yarn.lock
+*.min.js
+*.map
+~$*
+
+[tools]
+Power: Shutdown | systemctl poweroff
+Power: Reboot | systemctl reboot
+Power: Suspend | systemctl suspend
+Power: Lock Screen | loginctl lock-session
+
+[settings]
+debounce_ms = 2000
+max_file_size_mb = 15
+chunk_words = 170
+overlap_words = 30
+model = sentence-transformers/all-MiniLM-L6-v2
+threads = 2
+multiplier = 5
