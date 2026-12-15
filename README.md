@@ -17,7 +17,9 @@ Hybrid FTS5 + vector search across indexed PDFs and documents (even with typos l
 ## Features
 
 **Hyprid search**: combines sqlite fts5 exact keyword maching with dense vector embeddings (`all-MiniLM-L6-v2`) using RRF
+
 **Persistent Query worker**: ctx-daemon keeps a warm python worker alive for law-latency semetic search and watches configured dir via kernel notification `fsnotify`
+
 **App Launcher**: scans `.desktop` entres , respect `terminal=true` and tryExeec , launches gui apps with gio_launche , and open all the files based on the default set in the system.
 
 **Two Frontends**: it contain tui and a cli based clients to run the app and also you can integrate it in the normal quickshell too through changing the qml file with the given one . 
