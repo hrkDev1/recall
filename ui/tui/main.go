@@ -25,31 +25,46 @@ func resolveSocketPath() string {
 }
 
 type SearchRequest struct {
-	Action string      `json:"action,omitempty"`
-	Key    string      `json:"key,omitempty"`
-	Item   *SearchItem `json:"item,omitempty"`
-	Query  string      `json:"q"`
-	Mode   string      `json:"mode"`
+	Action    string      `json:"action,omitempty"`
+	Key       string      `json:"key,omitempty"`
+	Item      *SearchItem `json:"item,omitempty"`
+	Query     string      `json:"q"`
+	Mode      string      `json:"mode"`
+	SessionID string      `json:"session_id,omitempty"`
+	Cols      uint16      `json:"cols,omitempty"`
+	Rows      uint16      `json:"rows,omitempty"`
 }
 
 type SearchItem struct {
-	Type       string `json:"type"`
-	Title      string `json:"title"`
-	Sub        string `json:"sub"`
-	Path       string `json:"path"`
-	Exec       string `json:"exec"`
-	WorkDir    string `json:"work_dir,omitempty"`
-	Terminal   bool   `json:"terminal,omitempty"`
+	Type        string `json:"type"`
+	Title       string `json:"title"`
+	Sub         string `json:"sub"`
+	Path        string `json:"path"`
+	Exec        string `json:"exec"`
+	WorkDir     string `json:"work_dir,omitempty"`
+	Terminal    bool   `json:"terminal,omitempty"`
 	Icon        string `json:"icon,omitempty"`
 	DesktopID   string `json:"desktop_id,omitempty"`
 	DesktopPath string `json:"desktop_path,omitempty"`
 	Categories  string `json:"categories,omitempty"`
 	Binary      string `json:"binary,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
 }
 
 type SearchResponse struct {
-	Results []SearchItem `json:"results"`
+	Results   []SearchItem `json:"results"`
+	SessionID string       `json:"session_id,omitempty"`
+	Logs      string       `json:"logs,omitempty"`
+	Error     string       `json:"error,omitempty"`
 }
+
+type uiMode int
+
+const (
+	modeSearch uiMode = iota
+	modeTerminal
+	modeClip
+)
 
 type debounceMsg struct {
 	seq   int
@@ -64,6 +79,16 @@ type resultsMsg struct {
 	err       error
 }
 
+type logsMsg struct {
+	sessionID string
+	logs      string
+	err       error
+}
+
+type logsTickMsg struct {
+	sessionID string
+}
+
 var categoryTabs = []struct {
 	Key   string
 	Label string
@@ -73,42 +98,129 @@ var categoryTabs = []struct {
 	{"tool", "Commands"},
 	{"file", "Files"},
 	{"note", "Docs"},
+	{"exec", "Exec"},
+	{"proc", "Tasks"},
+	{"clip", "Clip"},
 }
 
 type model struct {
-	query         string
-	cursor        int
-	activeTab     int
-	allResults    []SearchItem
-	filteredItems []SearchItem
-	searching     bool
-	seq           int
-	width         int
-	height        int
-	lastLatencyMs int64
-	statusBanner  string
+	query           string
+	cursor          int
+	activeTab       int
+	allResults      []SearchItem
+	filteredItems   []SearchItem
+	searching       bool
+	seq             int
+	width           int
+	height          int
+	lastLatencyMs   int64
+	statusBanner    string
+	mode            uiMode
+	activeSession   *PTYSession
+	activeLogs      string
+	activeLogID     string
+	clipPreviewID   string
+	clipPreviewText string
+	previewScroll   int
+	clipViewID      string
+	clipViewTitle   string
+	clipViewText    string
+	clipViewBinary  bool
+	clipViewScroll  int
+	clipCopiedUntil time.Time
 }
 
-func sendDaemonAction(req SearchRequest) error {
+func sendDaemonRPC(req SearchRequest) (SearchResponse, error) {
 	conn, err := net.DialTimeout("unix", socketPath, 400*time.Millisecond)
 	if err != nil {
-		return err
+		return SearchResponse{}, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
-		return err
+		return SearchResponse{}, err
 	}
 	reqBytes = append(reqBytes, '\n')
 	if _, err := conn.Write(reqBytes); err != nil {
-		return err
+		return SearchResponse{}, err
 	}
 
 	scanner := bufio.NewScanner(conn)
-	scanner.Scan()
-	return scanner.Err()
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return SearchResponse{}, err
+		}
+		return SearchResponse{}, fmt.Errorf("no response from daemon")
+	}
+
+	var resp SearchResponse
+	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+		return SearchResponse{}, err
+	}
+	if resp.Error != "" {
+		return resp, fmt.Errorf("%s", resp.Error)
+	}
+	return resp, nil
+}
+
+func sendDaemonAction(req SearchRequest) error {
+	_, err := sendDaemonRPC(req)
+	return err
+}
+
+func copyTextToClipboard(text string) error {
+	if wl, err := exec.LookPath("wl-copy"); err == nil {
+		cmd := exec.Command(wl)
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	if xc, err := exec.LookPath("xclip"); err == nil {
+		cmd := exec.Command(xc, "-selection", "clipboard")
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("no clipboard tool (wl-copy/xclip) available")
+}
+
+func copyClipItem(id, fallbackText string, isBinary bool) error {
+	if id != "" {
+		if err := sendDaemonAction(SearchRequest{Action: "clip_copy", SessionID: id}); err == nil {
+			return nil
+		} else if isBinary || fallbackText == "" {
+			return err
+		}
+	}
+	if fallbackText != "" && !isBinary {
+		return copyTextToClipboard(fallbackText)
+	}
+	return fmt.Errorf("nothing to copy")
+}
+
+func fetchDaemonLogs(sessionID string) tea.Cmd {
+	return func() tea.Msg {
+		resp, err := sendDaemonRPC(SearchRequest{
+			Action:    "get_logs",
+			SessionID: sessionID,
+		})
+		return logsMsg{
+			sessionID: sessionID,
+			logs:      resp.Logs,
+			err:       err,
+		}
+	}
+}
+
+func scheduleLogTick(sessionID string) tea.Cmd {
+	return tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg {
+		return logsTickMsg{sessionID: sessionID}
+	})
 }
 
 func queryDaemon(q, mode string) tea.Cmd {
@@ -147,7 +259,7 @@ func queryDaemon(q, mode string) tea.Cmd {
 }
 
 func scheduleDebounce(seq int, q string) tea.Cmd {
-	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg {
+	return tea.Tick(300*time.Millisecond, func(time.Time) tea.Msg {
 		return debounceMsg{seq: seq, query: q}
 	})
 }
@@ -184,11 +296,179 @@ func (m model) countByTab(tabKey string) int {
 	return count
 }
 
+func (m *model) cycleTab(dir int) {
+	n := len(categoryTabs)
+	for step := 1; step < n; step++ {
+		idx := (m.activeTab + (step*dir)%n + n) % n
+		if m.countByTab(categoryTabs[idx].Key) > 0 {
+			m.activeTab = idx
+			m.cursor = 0
+			m.previewScroll = 0
+			m.rebuildItems()
+			return
+		}
+	}
+}
+
+func (m *model) scrollPreviewDown(step int) {
+	if len(m.filteredItems) == 0 || m.cursor >= len(m.filteredItems) {
+		return
+	}
+	w, h := m.width, m.height
+	if w == 0 {
+		w, h = 110, 30
+	}
+	paneHeight := max(12, h-7)
+	leftWidth := (w - 4) / 2
+	rightWidth := w - leftWidth - 4
+	_, maxScroll := renderPreviewPane(m.filteredItems[m.cursor], m.query, m.activeLogs, m.clipPreviewText, rightWidth-2, paneHeight, m.previewScroll)
+	m.previewScroll = min(maxScroll, m.previewScroll+step)
+}
+
 func (m model) Init() tea.Cmd {
 	return queryDaemon("", "fast")
 }
 
+func (m *model) syncLogPolling() tea.Cmd {
+	if m.mode == modeSearch && len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
+		target := m.filteredItems[m.cursor]
+		if target.Type == "proc" && target.SessionID != "" {
+			m.clipPreviewID = ""
+			m.clipPreviewText = ""
+			if m.activeLogID != target.SessionID {
+				m.activeLogID = target.SessionID
+				m.activeLogs = ""
+				return tea.Batch(fetchDaemonLogs(target.SessionID), scheduleLogTick(target.SessionID))
+			}
+			return nil
+		}
+		if target.Type == "clip" && target.SessionID != "" {
+			m.activeLogID = ""
+			m.activeLogs = ""
+			if target.Binary == "true" {
+				m.clipPreviewID = ""
+				m.clipPreviewText = ""
+				return nil
+			}
+			if m.clipPreviewID != target.SessionID {
+				m.clipPreviewID = target.SessionID
+				m.clipPreviewText = ""
+				return fetchClip(target.SessionID)
+			}
+			return nil
+		}
+	}
+	m.activeLogID = ""
+	m.activeLogs = ""
+	m.clipPreviewID = ""
+	m.clipPreviewText = ""
+	return nil
+}
+
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.mode == modeTerminal && m.activeSession != nil {
+		switch msg := msg.(type) {
+		case tea.WindowSizeMsg:
+			m.width = msg.Width
+			m.height = msg.Height
+			m.activeSession.Resize(max(20, m.width-4), max(6, m.height-4))
+			return m, nil
+
+		case ptyOutputMsg:
+			if msg.id == m.activeSession.ID {
+				return m, waitForPTYActivity(m.activeSession)
+			}
+			return m, nil
+
+		case ptyExitMsg:
+			return m, nil
+
+		case tea.KeyMsg:
+			switch msg.Type {
+			case tea.KeyCtrlQ:
+				m.activeSession.Detach()
+				m.activeSession = nil
+				m.mode = modeSearch
+				return m, queryDaemon(m.query, "fast")
+
+			case tea.KeyCtrlX:
+				id := m.activeSession.ID
+				m.activeSession.Detach()
+				m.activeSession = nil
+				m.mode = modeSearch
+				_ = sendDaemonAction(SearchRequest{Action: "kill_session", SessionID: id})
+				return m, queryDaemon(m.query, "fast")
+
+			default:
+				if b := keyMsgToBytes(msg); len(b) > 0 {
+					m.activeSession.WriteInput(b)
+				}
+				return m, nil
+			}
+		}
+		return m, nil
+	}
+
+	if m.mode == modeClip {
+		switch msg := msg.(type) {
+		case tea.WindowSizeMsg:
+			m.width = msg.Width
+			m.height = msg.Height
+			return m, nil
+
+		case clipmsg:
+			if msg.id == m.clipViewID {
+				m.clipViewText = msg.text
+			}
+			return m, nil
+
+		case tea.KeyMsg:
+			switch msg.Type {
+			case tea.KeyEsc, tea.KeyCtrlQ:
+				m.mode = modeSearch
+				return m, nil
+
+			case tea.KeyUp, tea.KeyCtrlP, tea.KeyShiftUp:
+				m.clipViewScroll = max(0, m.clipViewScroll-1)
+				return m, nil
+
+			case tea.KeyDown, tea.KeyCtrlN, tea.KeyShiftDown:
+				m.scrollClipModalDown(1)
+				return m, nil
+
+			case tea.KeyPgUp, tea.KeyCtrlU:
+				step := max(3, (m.height-4)/2)
+				m.clipViewScroll = max(0, m.clipViewScroll-step)
+				return m, nil
+
+			case tea.KeyPgDown, tea.KeyCtrlD:
+				step := max(3, (m.height-4)/2)
+				m.scrollClipModalDown(step)
+				return m, nil
+
+			case tea.KeyCtrlY:
+				if err := copyClipItem(m.clipViewID, m.clipViewText, m.clipViewBinary); err != nil {
+					m.statusBanner = err.Error()
+				} else {
+					m.statusBanner = ""
+					m.clipCopiedUntil = time.Now().Add(2 * time.Second)
+				}
+				return m, nil
+
+			case tea.KeyCtrlX:
+				if m.clipViewID != "" {
+					_ = sendDaemonAction(SearchRequest{Action: "clip_delete", SessionID: m.clipViewID})
+					m.clipPreviewID = ""
+					m.clipPreviewText = ""
+					m.mode = modeSearch
+					return m, queryDaemon(m.query, "fast")
+				}
+				return m, nil
+			}
+		}
+		return m, nil
+	}
+
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -217,6 +497,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastLatencyMs = msg.latencyMs
 		m.allResults = msg.results
 		m.rebuildItems()
+		return m, m.syncLogPolling()
+
+	case logsMsg:
+		if msg.sessionID == m.activeLogID && msg.err == nil {
+			m.activeLogs = msg.logs
+		}
+		return m, nil
+
+	case clipmsg:
+		if msg.id == m.clipPreviewID {
+			m.clipPreviewText = msg.text
+			m.previewScroll = 0
+		}
+		return m, nil
+
+	case logsTickMsg:
+		if m.mode == modeSearch && len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
+			target := m.filteredItems[m.cursor]
+			if target.Type == "proc" && target.SessionID == msg.sessionID && m.activeLogID == msg.sessionID {
+				return m, tea.Batch(fetchDaemonLogs(msg.sessionID), scheduleLogTick(msg.sessionID))
+			}
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -228,6 +530,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.query != "" {
 				m.query = ""
 				m.cursor = 0
+				m.previewScroll = 0
 				m.seq++
 				m.searching = false
 				return m, queryDaemon("", "fast")
@@ -235,32 +538,134 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case tea.KeyTab:
-			m.activeTab = (m.activeTab + 1) % len(categoryTabs)
-			m.cursor = 0
-			m.rebuildItems()
-			return m, nil
+			m.cycleTab(1)
+			return m, m.syncLogPolling()
 
 		case tea.KeyShiftTab:
-			m.activeTab = (m.activeTab - 1 + len(categoryTabs)) % len(categoryTabs)
-			m.cursor = 0
-			m.rebuildItems()
-			return m, nil
+			m.cycleTab(-1)
+			return m, m.syncLogPolling()
 
 		case tea.KeyUp, tea.KeyCtrlP:
 			if len(m.filteredItems) > 0 {
 				m.cursor = (m.cursor - 1 + len(m.filteredItems)) % len(m.filteredItems)
+				m.previewScroll = 0
 			}
-			return m, nil
+			return m, m.syncLogPolling()
 
 		case tea.KeyDown, tea.KeyCtrlN:
 			if len(m.filteredItems) > 0 {
 				m.cursor = (m.cursor + 1) % len(m.filteredItems)
+				m.previewScroll = 0
+			}
+			return m, m.syncLogPolling()
+
+		case tea.KeyPgUp, tea.KeyCtrlU:
+			step := max(3, (m.height-7)/2)
+			m.previewScroll = max(0, m.previewScroll-step)
+			return m, nil
+
+		case tea.KeyShiftUp:
+			m.previewScroll = max(0, m.previewScroll-1)
+			return m, nil
+
+		case tea.KeyPgDown, tea.KeyCtrlD:
+			step := max(3, (m.height-7)/2)
+			m.scrollPreviewDown(step)
+			return m, nil
+
+		case tea.KeyShiftDown:
+			m.scrollPreviewDown(1)
+			return m, nil
+
+		case tea.KeyCtrlX:
+			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
+				target := m.filteredItems[m.cursor]
+				if target.Type == "clip" && target.SessionID != "" {
+					_ = sendDaemonAction(SearchRequest{Action: "clip_delete", SessionID: target.SessionID})
+					m.clipPreviewID = ""
+					m.clipPreviewText = ""
+					return m, queryDaemon(m.query, "fast")
+				}
+				if target.SessionID != "" {
+					_ = sendDaemonAction(SearchRequest{Action: "kill_session", SessionID: target.SessionID})
+					return m, queryDaemon(m.query, "fast")
+				}
 			}
 			return m, nil
 
 		case tea.KeyEnter:
 			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
 				target := m.filteredItems[m.cursor]
+				cols := max(20, m.width-4)
+				rows := max(6, m.height-4)
+
+				if target.SessionID != "" && target.Type == "exec" {
+					sess, err := attachDaemonPTY(target.SessionID, target.Title, cols, rows)
+					if err != nil {
+						m.statusBanner = err.Error()
+						return m, nil
+					}
+					m.activeSession = sess
+					m.mode = modeTerminal
+					return m, waitForPTYActivity(sess)
+				}
+
+				if target.Type == "exec" {
+					if target.Terminal != msg.Alt {
+						resp, err := sendDaemonRPC(SearchRequest{
+							Action: "run_pty",
+							Item:   &target,
+							Cols:   uint16(cols),
+							Rows:   uint16(rows),
+						})
+						if err != nil {
+							m.statusBanner = err.Error()
+							return m, nil
+						}
+						sess, err := attachDaemonPTY(resp.SessionID, target.Title, cols, rows)
+						if err != nil {
+							m.statusBanner = err.Error()
+							return m, nil
+						}
+						m.activeSession = sess
+						m.mode = modeTerminal
+						return m, waitForPTYActivity(sess)
+					}
+					resp, err := sendDaemonRPC(SearchRequest{Action: "run_bg", Item: &target})
+					if err != nil {
+						m.statusBanner = err.Error()
+						return m, nil
+					}
+					m.statusBanner = "running in background"
+					return m, tea.Batch(
+						queryDaemon(m.query, "fast"),
+						tea.Tick(60*time.Millisecond, func(time.Time) tea.Msg {
+							return logsMsg{sessionID: resp.SessionID, logs: ""}
+						}))
+				}
+
+				if target.Type == "proc" {
+					return m, fetchDaemonLogs(target.SessionID)
+				}
+
+				if target.Type == "clip" {
+					m.mode = modeClip
+					m.clipViewID = target.SessionID
+					m.clipViewTitle = target.Title
+					m.clipViewBinary = (target.Binary == "true")
+					m.clipViewScroll = 0
+					m.clipCopiedUntil = time.Time{}
+					if m.clipPreviewID == target.SessionID && m.clipPreviewText != "" {
+						m.clipViewText = m.clipPreviewText
+						return m, nil
+					}
+					m.clipViewText = target.Title
+					if !m.clipViewBinary && target.SessionID != "" {
+						return m, fetchClip(target.SessionID)
+					}
+					return m, nil
+				}
+
 				if err := sendDaemonAction(SearchRequest{Action: "launch", Item: &target}); err != nil && target.Exec != "" {
 					cmd := exec.Command("sh", "-c", "setsid -f "+target.Exec+" >/dev/null 2>&1 || "+target.Exec+" >/dev/null 2>&1 &")
 					_ = cmd.Start()
@@ -272,12 +677,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyCtrlY:
 			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
 				target := m.filteredItems[m.cursor]
+				if target.Type == "clip" {
+					fallback := target.Title
+					if m.clipPreviewID == target.SessionID && m.clipPreviewText != "" {
+						fallback = m.clipPreviewText
+					}
+					if err := copyClipItem(target.SessionID, fallback, target.Binary == "true"); err != nil {
+						m.statusBanner = err.Error()
+					} else {
+						m.statusBanner = "copied to clipboard"
+					}
+					return m, nil
+				}
 				clip := target.Path
 				if clip == "" {
 					clip = target.Exec
 				}
-				_ = exec.Command("sh", "-c", fmt.Sprintf("printf '%%s' %q | wl-copy 2>/dev/null || printf '%%s' %q | xclip -selection clipboard 2>/dev/null", clip, clip)).Run()
-				m.statusBanner = "copied to clipboard"
+				if err := copyTextToClipboard(clip); err != nil {
+					m.statusBanner = err.Error()
+				} else {
+					m.statusBanner = "copied to clipboard"
+				}
 			}
 			return m, nil
 
@@ -297,6 +717,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				runes := []rune(m.query)
 				m.query = string(runes[:len(runes)-1])
 				m.cursor = 0
+				m.previewScroll = 0
 				m.seq++
 				if strings.TrimSpace(m.query) == "" {
 					m.searching = false
@@ -309,12 +730,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeySpace:
 			m.query += " "
 			m.cursor = 0
+			m.previewScroll = 0
 			m.seq++
 			return m, tea.Batch(queryDaemon(m.query, "fast"), scheduleDebounce(m.seq, m.query))
 
 		case tea.KeyRunes:
 			m.query += string(msg.Runes)
 			m.cursor = 0
+			m.previewScroll = 0
 			m.seq++
 			return m, tea.Batch(queryDaemon(m.query, "fast"), scheduleDebounce(m.seq, m.query))
 		}
@@ -330,15 +753,89 @@ func typeGlyphAndBadge(t string) (string, string) {
 		return ">_", "Cmd"
 	case "file":
 		return "▤", "File"
+	case "exec":
+		return "⌘", "EXEC"
+	case "proc":
+		return "⚙", "TASK"
+	case "clip":
+		return "⎘", "Clip"
 	default:
 		return "◫", "Doc"
 	}
+}
+
+func (m *model) scrollClipModalDown(step int) {
+	w, h := m.width, m.height
+	if w == 0 {
+		w, h = 110, 30
+	}
+	availLines := max(4, h-4)
+	body := m.clipViewText
+	if m.clipViewBinary {
+		body = m.clipViewTitle + "\n\nBinary/Image payload — press Ctrl+Y to copy to Wayland clipboard."
+	}
+	wrapped := lipgloss.NewStyle().Width(max(16, w-6)).Render(body)
+	_, _, _, _, maxScroll := sliceScrollableText(wrapped, m.clipViewScroll, availLines)
+	m.clipViewScroll = min(maxScroll, m.clipViewScroll+step)
+}
+
+func renderClipModalView(m model) string {
+	accent := lipgloss.Color("#89b4fa")
+	green := lipgloss.Color("#a6e3a1")
+	dim := lipgloss.Color("#7f849c")
+	textCol := lipgloss.Color("#cdd6f4")
+
+	body := m.clipViewText
+	if m.clipViewBinary {
+		body = m.clipViewTitle + "\n\nBinary/Image payload — press Ctrl+Y to copy to Wayland clipboard."
+	}
+	if body == "" {
+		body = m.clipViewTitle
+	}
+
+	availLines := max(4, m.height-4)
+	wrapped := lipgloss.NewStyle().Foreground(textCol).Width(max(16, m.width-6)).Render(body)
+	visible, s, end, total, maxScroll := sliceScrollableText(wrapped, m.clipViewScroll, availLines)
+
+	var badges []string
+	if time.Now().Before(m.clipCopiedUntil) {
+		badges = append(badges, lipgloss.NewStyle().Foreground(green).Bold(true).Render("✓ COPIED"))
+	} else if m.statusBanner != "" {
+		badges = append(badges, lipgloss.NewStyle().Foreground(dim).Render("["+m.statusBanner+"]"))
+	}
+	if maxScroll > 0 {
+		badges = append(badges, lipgloss.NewStyle().Foreground(dim).Render(fmt.Sprintf("Lines %d-%d/%d", s+1, end, total)))
+	}
+	rightHeader := strings.Join(badges, "  ")
+
+	headerLeft := lipgloss.NewStyle().Foreground(accent).Bold(true).Render("⎘ Clipboard Entry #" + m.clipViewID)
+	spacer := max(1, m.width-4-lipgloss.Width(headerLeft)-lipgloss.Width(rightHeader))
+	header := headerLeft + strings.Repeat(" ", spacer) + rightHeader
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(accent).
+		Padding(0, 1).
+		Width(m.width - 2).
+		Height(availLines).
+		Render(visible)
+
+	footer := lipgloss.NewStyle().Foreground(dim).Render(
+		"↑↓/PgUp/PgDn scroll • Ctrl+Y copy • Ctrl+X delete • Esc back",
+	)
+	return lipgloss.JoinVertical(lipgloss.Left, header, box, footer)
 }
 
 func (m model) View() string {
 	if m.width == 0 {
 		m.width = 110
 		m.height = 30
+	}
+	if m.mode == modeTerminal && m.activeSession != nil {
+		return renderEmbeddedTerminalView(m.activeSession, m.width, m.height)
+	}
+	if m.mode == modeClip {
+		return renderClipModalView(m)
 	}
 
 	accent := lipgloss.Color("#89b4fa")
@@ -462,7 +959,7 @@ func (m model) View() string {
 
 	var rightBody string
 	if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
-		rightBody = renderPreviewPane(m.filteredItems[m.cursor], m.query, rightWidth-2, paneHeight)
+		rightBody, _ = renderPreviewPane(m.filteredItems[m.cursor], m.query, m.activeLogs, m.clipPreviewText, rightWidth-2, paneHeight, m.previewScroll)
 	} else {
 		rightBody = lipgloss.NewStyle().Foreground(dim).Render("Select an item to preview.")
 	}
@@ -486,7 +983,7 @@ func (m model) View() string {
 		Render(counter)
 
 	keysHelp := lipgloss.NewStyle().Foreground(dim).Render(
-		"↑↓ navigate • Enter open • Tab category • Ctrl+C clear/quit • Ctrl+Y copy • Ctrl+O folder • Esc quit",
+		"↑↓ navigate • PgUp/PgDn scroll • Enter open • Tab category • Ctrl+C clear/quit • Ctrl+Y copy • Esc quit",
 	)
 	footerPad := max(1, m.width-2-lipgloss.Width(keysHelp)-lipgloss.Width(counterPill))
 	footer := keysHelp + strings.Repeat(" ", footerPad) + counterPill
@@ -505,5 +1002,31 @@ func main() {
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "ctx-tui error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+type clipmsg struct {
+	id   string
+	text string
+}
+
+func fetchClip(id string) tea.Cmd {
+	return func() tea.Msg {
+		conn, err := net.DialTimeout("unix", socketPath, 300*time.Millisecond)
+		if err != nil {
+			return clipmsg{id: id}
+		}
+		defer conn.Close()
+		req, _ := json.Marshal(SearchRequest{Action: "clip_decode", SessionID: id})
+		_, _ = conn.Write(append(req, '\n'))
+		scanner := bufio.NewScanner(conn)
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		if scanner.Scan() {
+			var resp SearchResponse
+			if json.Unmarshal(scanner.Bytes(), &resp) == nil {
+				return clipmsg{id: id, text: resp.Logs}
+			}
+		}
+		return clipmsg{id: id}
 	}
 }

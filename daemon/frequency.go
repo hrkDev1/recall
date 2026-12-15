@@ -39,6 +39,9 @@ func loadFStore() *FreStore {
 }
 
 func itemfrekey(item SearchItem) string {
+	if item.Type == "clip" && item.SessionID != "" {
+		return "clip:" + item.SessionID
+	}
 	if item.DesktopID != "" {
 		return "app:" + item.DesktopID
 	}

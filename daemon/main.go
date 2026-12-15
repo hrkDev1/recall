@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -90,11 +91,14 @@ type Config struct {
 	MaxSizeMB   int64
 }
 type SearchRequest struct {
-	Action string      `json:"action,omitempty"`
-	Key    string      `json:"key,omitempty"`
-	Item   *SearchItem `json:"item,omitempty"`
-	Query  string      `json:"q"`
-	Mode   string      `json:"mode"`
+	Action    string      `json:"action,omitempty"`
+	Key       string      `json:"key,omitempty"`
+	Item      *SearchItem `json:"item,omitempty"`
+	Query     string      `json:"q"`
+	Mode      string      `json:"mode"`
+	SessionID string      `json:"session_id,omitempty"`
+	Cols      uint16      `json:"cols,omitempty"`
+	Rows      uint16      `json:"rows,omitempty"`
 }
 
 type SearchItem struct {
@@ -110,10 +114,14 @@ type SearchItem struct {
 	DesktopPath string `json:"desktop_path,omitempty"`
 	Categories  string `json:"categories,omitempty"`
 	Binary      string `json:"binary,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
 }
 
 type SearchResponse struct {
-	Results []SearchItem `json:"results"`
+	Results   []SearchItem `json:"results"`
+	SessionID string       `json:"session_id,omitempty"`
+	Logs      string       `json:"logs,omitempty"`
+	Error     string       `json:"error,omitempty"`
 }
 
 func expandHome(p string) string {
@@ -216,7 +224,7 @@ func shouldIndex(path string, cfg Config) bool {
 	return true
 }
 
-func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecency *FreStore) []SearchItem {
+func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecency *FreStore, sup *Supervisor, paths *PathResolver) []SearchItem {
 	q := strings.ToLower(strings.TrimSpace(query))
 	var out []SearchItem
 	seen := make(map[string]bool)
@@ -226,6 +234,11 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 		if !seen[k] {
 			seen[k] = true
 			out = append(out, item)
+		}
+	}
+	if sup != nil {
+		for _, item := range sup.ListItems(query) {
+			addUnique(item)
 		}
 	}
 
@@ -248,6 +261,10 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 				Binary:      app.Binary,
 			})
 		}
+	}
+
+	for _, clipItem := range listClipboardItems(query, 20) {
+		addUnique(clipItem)
 	}
 
 	if q != "" {
@@ -292,6 +309,11 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 	if q == "" && len(out) > 15 {
 		out = out[:15]
 	} else if q != "" {
+		if paths != nil {
+			if execItem, ok := paths.DetectSearchItem(query); ok {
+				addUnique(execItem)
+			}
+		}
 		for _, fb := range buildFallbackItems(query) {
 			addUnique(fb)
 		}
@@ -399,7 +421,7 @@ func (w *DeepWorker) Query(query string, top int) []SearchItem {
 	return resp.Results
 }
 
-func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *AppCache, fre *FreStore) {
+func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver) {
 	_ = os.Remove(socketPath)
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
@@ -441,13 +463,79 @@ func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *App
 					}
 					_, _ = c.Write([]byte(`{"results":[]}` + "\n"))
 					continue
+
+				case "run_bg":
+					if req.Item != nil {
+						proc, err := sup.StartBG(req.Item.Exec, req.Item.WorkDir)
+						if err != nil {
+							b, _ := json.Marshal(SearchResponse{Error: err.Error()})
+							_, _ = c.Write(append(b, '\n'))
+						} else {
+							b, _ := json.Marshal(SearchResponse{SessionID: proc.ID})
+							_, _ = c.Write(append(b, '\n'))
+						}
+					}
+					continue
+
+				case "run_pty":
+					if req.Item != nil {
+						sess, err := sup.StartPTY(req.Item.Exec, req.Item.WorkDir, req.Cols, req.Rows)
+						if err != nil {
+							b, _ := json.Marshal(SearchResponse{Error: err.Error()})
+							_, _ = c.Write(append(b, '\n'))
+						} else {
+							b, _ := json.Marshal(SearchResponse{SessionID: sess.ID})
+							_, _ = c.Write(append(b, '\n'))
+						}
+					}
+					continue
+
+				case "attach_pty":
+					sup.AttachPTYConn(c, req.SessionID, req.Cols, req.Rows)
+					return
+
+				case "kill_session":
+					sup.Kill(req.SessionID)
+					_, _ = c.Write([]byte(`{"results":[]}` + "\n"))
+					continue
+
+				case "get_logs":
+					b, _ := json.Marshal(SearchResponse{Logs: sup.getlogs(req.SessionID)})
+					_, _ = c.Write(append(b, '\n'))
+					continue
+
+				case "clip_list":
+					items := listClipboardItems(req.Query, 80)
+					b, _ := json.Marshal(SearchResponse{Results: items})
+					_, _ = c.Write(append(b, '\n'))
+					continue
+
+				case "clip_decode":
+					txt := decodeClipboardItem(req.SessionID)
+					b, _ := json.Marshal(SearchResponse{Logs: txt})
+					_, _ = c.Write(append(b, '\n'))
+					continue
+
+				case "clip_copy":
+					if err := copyClipboardItemToWayland(req.SessionID); err != nil {
+						b, _ := json.Marshal(SearchResponse{Error: err.Error()})
+						_, _ = c.Write(append(b, '\n'))
+					} else {
+						_, _ = c.Write([]byte(`{"results":[]}` + "\n"))
+					}
+					continue
+
+				case "clip_delete":
+					_ = deleteClipboardItem(req.SessionID)
+					_, _ = c.Write([]byte(`{"results":[]}` + "\n"))
+					continue
 				}
 
 				var results []SearchItem
 				if req.Mode == "deep" {
-					results = deepsearchhelper(req.Query, cfg, db, worker, appCache, fre)
+					results = deepsearchhelper(req.Query, cfg, db, worker, appCache, fre, sup, paths)
 				} else {
-					results = fastSearch(req.Query, cfg, db, appCache, fre)
+					results = fastSearch(req.Query, cfg, db, appCache, fre, sup, paths)
 				}
 
 				respBytes, _ := json.Marshal(SearchResponse{Results: results})
@@ -583,14 +671,16 @@ func main() {
 
 	appCache := newAppCache()
 	fre := loadFStore()
+	sup := newSupervisor()
+	paths := newresolve()
 
-	go startSocketServer(cfg, db, worker, appCache, fre)
+	go startSocketServer(cfg, db, worker, appCache, fre, sup, paths)
 	startWatcher(cfg)
 }
 
-func deepsearchhelper(query string, cfg Config, db *sql.DB, worker *DeepWorker, appcache *AppCache, fre *FreStore) []SearchItem {
+func deepsearchhelper(query string, cfg Config, db *sql.DB, worker *DeepWorker, appcache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver) []SearchItem {
 	q := strings.ToLower(strings.TrimSpace(query))
-	base := fastSearch(query, cfg, db, appcache, fre)
+	base := fastSearch(query, cfg, db, appcache, fre, sup, paths)
 	seen := make(map[string]bool, len(base))
 	for _, item := range base {
 		seen[itemfrekey(item)] = true
@@ -603,6 +693,14 @@ func deepsearchhelper(query string, cfg Config, db *sql.DB, worker *DeepWorker, 
 		}
 	}
 	rankSearchItems(base, q, fre)
+
+	if execItem, ok := paths.DetectSearchItem(query); ok {
+		k := itemfrekey(execItem)
+		if !seen[k] {
+			seen[k] = true
+			base = append([]SearchItem{execItem}, base...)
+		}
+	}
 	return base
 }
 
@@ -692,45 +790,111 @@ func openFileWithDefault(filePath string, appCache *AppCache) *exec.Cmd {
 	return exec.Command("xdg-open", filePath)
 }
 
+var sessionEnvKeys = map[string]bool{
+	"WAYLAND_DISPLAY":              true,
+	"DISPLAY":                      true,
+	"XAUTHORITY":                   true,
+	"XDG_SESSION_TYPE":             true,
+	"XDG_CURRENT_DESKTOP":          true,
+	"XDG_SESSION_DESKTOP":          true,
+	"XDG_SESSION_ID":               true,
+	"XDG_SESSION_PATH":             true,
+	"XDG_SEAT":                     true,
+	"XDG_SEAT_PATH":                true,
+	"XDG_VTNR":                     true,
+	"XDG_RUNTIME_DIR":              true,
+	"DBUS_SESSION_BUS_ADDRESS":     true,
+	"NIRI_SOCKET":                  true,
+	"HYPRLAND_INSTANCE_SIGNATURE":  true,
+	"SWAYSOCK":                     true,
+	"QT_QPA_PLATFORM":              true,
+	"GDK_BACKEND":                  true,
+	"EGL_PLATFORM":                 true,
+	"ELECTRON_OZONE_PLATFORM_HINT": true,
+	"MOZ_ENABLE_WAYLAND":           true,
+	"SDL_VIDEODRIVER":              true,
+}
+
 func buildGuiEnv() []string {
-	env := os.Environ()
-	hasKey := func(prefix string) bool {
-		for _, e := range env {
-			if strings.HasPrefix(e, prefix) {
-				return true
-			}
+	envMap := make(map[string]string)
+	var keys []string
+	setEnv := func(k, v string, overwrite bool) {
+		if _, exists := envMap[k]; !exists {
+			keys = append(keys, k)
+			envMap[k] = v
+		} else if overwrite {
+			envMap[k] = v
 		}
-		return false
 	}
 
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
-		env = append(env, "XDG_RUNTIME_DIR="+runtimeDir)
-	}
-	if !hasKey("DBUS_SESSION_BUS_ADDRESS=") {
-		busPath := filepath.Join(runtimeDir, "bus")
-		if _, err := os.Stat(busPath); err == nil {
-			env = append(env, "DBUS_SESSION_BUS_ADDRESS=unix:path="+busPath)
+	for _, e := range os.Environ() {
+		if k, v, ok := strings.Cut(e, "="); ok {
+			setEnv(k, v, true)
 		}
 	}
-	if !hasKey("WAYLAND_DISPLAY=") {
+
+	// Pull live graphical session variables from systemd --user (ctx-daemon
+	// often starts before the compositor imports WAYLAND_DISPLAY / XDG_SESSION_TYPE).
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if k, v, ok := strings.Cut(line, "="); ok && k != "" {
+				setEnv(k, v, sessionEnvKeys[k])
+			}
+		}
+	}
+
+	runtimeDir := envMap["XDG_RUNTIME_DIR"]
+	if runtimeDir == "" {
+		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
+		setEnv("XDG_RUNTIME_DIR", runtimeDir, true)
+	}
+	if envMap["DBUS_SESSION_BUS_ADDRESS"] == "" {
+		busPath := filepath.Join(runtimeDir, "bus")
+		if _, err := os.Stat(busPath); err == nil {
+			setEnv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+busPath, true)
+		}
+	}
+	if envMap["WAYLAND_DISPLAY"] == "" {
 		if matches, err := filepath.Glob(filepath.Join(runtimeDir, "wayland-[0-9]*")); err == nil {
 			for _, m := range matches {
 				if !strings.HasSuffix(m, ".lock") {
-					env = append(env, "WAYLAND_DISPLAY="+filepath.Base(m))
+					setEnv("WAYLAND_DISPLAY", filepath.Base(m), true)
 					break
 				}
 			}
 		}
 	}
-	if !hasKey("DISPLAY=") {
+	if envMap["DISPLAY"] == "" {
 		if matches, err := filepath.Glob("/tmp/.X11-unix/X*"); err == nil && len(matches) > 0 {
-			num := strings.TrimPrefix(filepath.Base(matches[0]), "X")
-			if num != "" {
-				env = append(env, "DISPLAY=:"+num)
+			for _, m := range matches {
+				// Avoid picking up a root-owned display-manager X socket on pure Wayland sessions.
+				if info, statErr := os.Stat(m); statErr == nil {
+					if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) && envMap["WAYLAND_DISPLAY"] != "" {
+						continue
+					}
+				}
+				num := strings.TrimPrefix(filepath.Base(m), "X")
+				if num != "" {
+					setEnv("DISPLAY", ":"+num, true)
+					break
+				}
 			}
 		}
+	}
+	if envMap["WAYLAND_DISPLAY"] != "" {
+		if envMap["XDG_SESSION_TYPE"] == "" {
+			setEnv("XDG_SESSION_TYPE", "wayland", true)
+		}
+		if envMap["ELECTRON_OZONE_PLATFORM_HINT"] == "" {
+			setEnv("ELECTRON_OZONE_PLATFORM_HINT", "auto", true)
+		}
+	}
+
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+envMap[k])
 	}
 	return env
 }
@@ -751,7 +915,9 @@ func startDetachedCmd(cmd *exec.Cmd, label string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		log.Printf("launch failed (%s): %v", label, err)
+		return
 	}
+	go func() { _ = cmd.Wait() }()
 }
 
 func executeItem(target SearchItem, appCache *AppCache) {
