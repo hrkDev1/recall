@@ -22,11 +22,13 @@ type ZenEntry struct {
 }
 
 type ZenCache struct {
-	mu       sync.RWMutex
-	tabs     []ZenEntry
-	tabsAt   time.Time
-	marks    []ZenEntry
-	marksAt  time.Time
+	mu           sync.RWMutex
+	tabs         []ZenEntry
+	tabsAt       time.Time
+	tabsLoading  bool
+	marks        []ZenEntry
+	marksAt      time.Time
+	marksLoading bool
 }
 
 var zenQuickSites = []struct {
@@ -67,51 +69,61 @@ func newZenCache() *ZenCache {
 
 func (c *ZenCache) Tabs() []ZenEntry {
 	c.mu.RLock()
-	fresh := time.Since(c.tabsAt) < 15*time.Second && c.tabs != nil
+	stale := time.Since(c.tabsAt) >= 15*time.Second
 	out := make([]ZenEntry, len(c.tabs))
 	copy(out, c.tabs)
 	c.mu.RUnlock()
-	if fresh {
-		return out
+	if stale {
+		go c.ReloadTabs()
 	}
-	c.ReloadTabs()
-	c.mu.RLock()
-	out = make([]ZenEntry, len(c.tabs))
-	copy(out, c.tabs)
-	c.mu.RUnlock()
 	return out
 }
 
 func (c *ZenCache) Bookmarks() []ZenEntry {
 	c.mu.RLock()
-	fresh := time.Since(c.marksAt) < 60*time.Second && c.marks != nil
+	stale := time.Since(c.marksAt) >= 60*time.Second
 	out := make([]ZenEntry, len(c.marks))
 	copy(out, c.marks)
 	c.mu.RUnlock()
-	if fresh {
-		return out
+	if stale {
+		go c.ReloadBookmarks()
 	}
-	c.ReloadBookmarks()
-	c.mu.RLock()
-	out = make([]ZenEntry, len(c.marks))
-	copy(out, c.marks)
-	c.mu.RUnlock()
 	return out
 }
 
 func (c *ZenCache) ReloadTabs() {
+	c.mu.Lock()
+	if c.tabsLoading {
+		c.mu.Unlock()
+		return
+	}
+	c.tabsLoading = true
+	c.mu.Unlock()
+
 	tabs := loadZenOpenTabs()
+
 	c.mu.Lock()
 	c.tabs = tabs
 	c.tabsAt = time.Now()
+	c.tabsLoading = false
 	c.mu.Unlock()
 }
 
 func (c *ZenCache) ReloadBookmarks() {
+	c.mu.Lock()
+	if c.marksLoading {
+		c.mu.Unlock()
+		return
+	}
+	c.marksLoading = true
+	c.mu.Unlock()
+
 	marks := loadZenBookmarks()
+
 	c.mu.Lock()
 	c.marks = marks
 	c.marksAt = time.Now()
+	c.marksLoading = false
 	c.mu.Unlock()
 }
 

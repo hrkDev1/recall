@@ -670,7 +670,7 @@ func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *App
 
 				var results []SearchItem
 				if req.Mode == "deep" {
-					results = deepsearchhelper(req.Query, cfg, db, worker, appCache, fre, sup, paths, wifiCache, zenCache)
+					results = deepsearchhelper(req.Query, worker)
 				} else {
 					results = fastSearch(req.Query, cfg, db, appCache, fre, sup, paths, wifiCache, zenCache)
 				}
@@ -817,33 +817,12 @@ func main() {
 	startWatcher(cfg)
 }
 
-func deepsearchhelper(query string, cfg Config, db *sql.DB, worker *DeepWorker, appcache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver, wifiCache *WifiCache, zenCache *ZenCache) []SearchItem {
+func deepsearchhelper(query string, worker *DeepWorker) []SearchItem {
 	q := strings.ToLower(strings.TrimSpace(query))
-	if strings.HasPrefix(q, ">") || strings.HasPrefix(q, "=") {
-		return buildFallbackItems(query)
+	if q == "" || strings.HasPrefix(q, ">") || strings.HasPrefix(q, "=") {
+		return nil
 	}
-	base := fastSearch(query, cfg, db, appcache, fre, sup, paths, wifiCache, zenCache)
-	seen := make(map[string]bool, len(base))
-	for _, item := range base {
-		seen[itemfrekey(item)] = true
-	}
-	for _, item := range worker.Query(query, 6) {
-		k := itemfrekey(item)
-		if !seen[k] {
-			seen[k] = true
-			base = append(base, item)
-		}
-	}
-	rankSearchItems(base, q, fre)
-
-	if execItem, ok := paths.DetectSearchItem(query); ok {
-		k := itemfrekey(execItem)
-		if !seen[k] {
-			seen[k] = true
-			base = append([]SearchItem{execItem}, base...)
-		}
-	}
-	return base
+	return worker.Query(query, 6)
 }
 
 func splitExecArgs(raw string) []string {

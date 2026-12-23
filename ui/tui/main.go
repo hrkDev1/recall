@@ -275,6 +275,16 @@ func scheduleDebounce(seq int, q string) tea.Cmd {
 	})
 }
 
+func itemKey(item SearchItem) string {
+	if item.Path != "" {
+		return item.Type + ":" + item.Path
+	}
+	if item.SessionID != "" && (item.Type == "clip" || item.Type == "proc" || item.Type == "exec") {
+		return item.Type + ":" + item.SessionID
+	}
+	return item.Type + ":" + item.Title + ":" + item.Exec
+}
+
 func (m *model) rebuildItems() {
 	tabKey := categoryTabs[m.activeTab].Key
 	if tabKey == "all" {
@@ -547,16 +557,32 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.query != m.query {
 			return m, nil
 		}
-		if msg.mode == "deep" {
-			m.searching = false
-		}
 		if msg.err != nil {
+			if msg.mode == "deep" {
+				m.searching = false
+				return m, nil
+			}
 			m.statusBanner = "daemon offline"
 			return m, nil
 		}
 		m.statusBanner = ""
-		m.lastLatencyMs = msg.latencyMs
-		m.allResults = msg.results
+		if msg.mode == "deep" {
+			m.searching = false
+			seen := make(map[string]bool, len(m.allResults))
+			for _, item := range m.allResults {
+				seen[itemKey(item)] = true
+			}
+			for _, item := range msg.results {
+				k := itemKey(item)
+				if !seen[k] {
+					seen[k] = true
+					m.allResults = append(m.allResults, item)
+				}
+			}
+		} else {
+			m.lastLatencyMs = msg.latencyMs
+			m.allResults = msg.results
+		}
 		m.rebuildItems()
 		return m, tea.Batch(m.syncLogPolling(), m.maybeFetchProcStatus())
 

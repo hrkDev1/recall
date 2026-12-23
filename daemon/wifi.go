@@ -21,40 +21,82 @@ type WifiProfile struct {
 }
 
 type WifiCache struct {
-	mu       sync.RWMutex
-	profiles []WifiProfile
-	loadedAt time.Time
+	mu        sync.RWMutex
+	profiles  []WifiProfile
+	loadedAt  time.Time
+	reloading bool
+	avail     map[string]string
+	availAt   time.Time
+	scanning  bool
 }
 
 func newWifiCache() *WifiCache {
 	c := &WifiCache{}
-	c.Reload()
+	go c.Reload()
+	go c.refreshAvailable()
 	return c
 }
 
 func (c *WifiCache) List() []WifiProfile {
 	c.mu.RLock()
-	fresh := time.Since(c.loadedAt) < 30*time.Second && len(c.profiles) > 0
+	stale := time.Since(c.loadedAt) >= 30*time.Second
 	out := make([]WifiProfile, len(c.profiles))
 	copy(out, c.profiles)
 	c.mu.RUnlock()
-	if fresh {
-		return out
+	if stale {
+		go c.Reload()
 	}
-	c.Reload()
-	c.mu.RLock()
-	out = make([]WifiProfile, len(c.profiles))
-	copy(out, c.profiles)
-	c.mu.RUnlock()
 	return out
 }
 
+func (c *WifiCache) available() map[string]string {
+	c.mu.RLock()
+	stale := time.Since(c.availAt) >= 15*time.Second
+	out := make(map[string]string, len(c.avail))
+	for k, v := range c.avail {
+		out[k] = v
+	}
+	c.mu.RUnlock()
+	if stale {
+		go c.refreshAvailable()
+	}
+	return out
+}
+
+func (c *WifiCache) refreshAvailable() {
+	c.mu.Lock()
+	if c.scanning {
+		c.mu.Unlock()
+		return
+	}
+	c.scanning = true
+	c.mu.Unlock()
+
+	avail := scanAvailableWifi()
+
+	c.mu.Lock()
+	c.avail = avail
+	c.availAt = time.Now()
+	c.scanning = false
+	c.mu.Unlock()
+}
+
 func (c *WifiCache) Reload() {
+	c.mu.Lock()
+	if c.reloading {
+		c.mu.Unlock()
+		return
+	}
+	c.reloading = true
+	c.mu.Unlock()
+
 	profiles := loadWifiProfiles()
 	saveWifiProfilesFile(profiles)
+
 	c.mu.Lock()
 	c.profiles = profiles
 	c.loadedAt = time.Now()
+	c.reloading = false
 	c.mu.Unlock()
 }
 
@@ -176,7 +218,7 @@ func (c *WifiCache) Search(q string) []SearchItem {
 		return nil
 	}
 	isWifiAll := normQ == "wifi"
-	avail := scanAvailableWifi()
+	avail := c.available()
 
 	var items []SearchItem
 	for _, p := range c.List() {
