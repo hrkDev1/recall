@@ -1,14 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"image"
+	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,19 +17,29 @@ import (
 	"golang.org/x/image/draw"
 )
 
-var iconCache = make(map[string]string)
+type cachedImagePreview struct {
+	art string
+	w   int
+	h   int
+}
 
-func resolveIconPNG(iconName string) string {
-	if iconName == "" {
-		return ""
-	}
-	if strings.HasSuffix(iconName, ".png") || strings.HasSuffix(iconName, ".jpg") || strings.HasSuffix(iconName, ".jpeg") {
-		if _, err := os.Stat(iconName); err == nil {
-			return iconName
-		}
-	}
+type sixelPlacement struct {
+	rowOffset int
+	seq       string
+}
+
+var (
+	iconCache         = make(map[string]string)
+	iconPathCache     = make(map[string]string)
+	iconSearchDirs    = initIconSearchDirs()
+	imagePreviewCache = make(map[string]cachedImagePreview)
+	sixelPreviewCache = make(map[string]cachedImagePreview)
+	clipPreviewCache  = make(map[string]string)
+)
+
+func initIconSearchDirs() []string {
 	home, _ := os.UserHomeDir()
-	searchdirs := []string{
+	return []string{
 		filepath.Join(home, ".local/share/icons/hicolor/48x48/apps"),
 		filepath.Join(home, ".local/share/icons/hicolor/64x64/apps"),
 		filepath.Join(home, ".local/share/icons/hicolor/128x128/apps"),
@@ -42,14 +53,31 @@ func resolveIconPNG(iconName string) string {
 		"/usr/share/icons/breeze/apps/48",
 		"/usr/share/pixmaps",
 	}
-	for _, dir := range searchdirs {
+}
+
+func resolveIconPNG(iconName string) string {
+	if iconName == "" {
+		return ""
+	}
+	if cached, ok := iconPathCache[iconName]; ok {
+		return cached
+	}
+	if strings.HasSuffix(iconName, ".png") || strings.HasSuffix(iconName, ".jpg") || strings.HasSuffix(iconName, ".jpeg") {
+		if _, err := os.Stat(iconName); err == nil {
+			iconPathCache[iconName] = iconName
+			return iconName
+		}
+	}
+	for _, dir := range iconSearchDirs {
 		for _, ext := range []string{".png", ".jpg", ".jpeg"} {
 			p := filepath.Join(dir, iconName+ext)
 			if _, err := os.Stat(p); err == nil {
+				iconPathCache[iconName] = p
 				return p
 			}
 		}
 	}
+	iconPathCache[iconName] = ""
 	return ""
 }
 
@@ -125,7 +153,7 @@ func sliceScrollableText(rendered string, scroll, availLines int) (string, int, 
 	return strings.Join(lines[s:end], "\n"), s, end, total, maxScroll
 }
 
-func renderPreviewPane(item SearchItem, query, activeLogs, clipText string, width, height, scroll int) (string, int) {
+func renderPreviewPane(item SearchItem, query, activeLogs, clipText, statusLine string, width, height, scroll int) (string, int, *sixelPlacement) {
 	accent := lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
 	subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#7f849c"))
 	textStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#cdd6f4"))
@@ -145,7 +173,9 @@ func renderPreviewPane(item SearchItem, query, activeLogs, clipText string, widt
 		)
 		topRow := lipgloss.JoinHorizontal(lipgloss.Top, iconArt, "   ", titleBlock)
 
-		statusLine := runtimeStatus(item.Binary)
+		if statusLine == "" {
+			statusLine = "○ Checking..."
+		}
 		metaBox := lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("#45475a")).
@@ -195,6 +225,34 @@ func renderPreviewPane(item SearchItem, query, activeLogs, clipText string, widt
 				item.Path,
 			))
 		}
+		if isImageFile(item.Path) {
+			header := accent.Render("📄 " + item.Title)
+			if supportsSixel() {
+				maxPxW := max(80, (width-6)*8)
+				maxPxH := max(64, (height-9)*16)
+				cacheKey := fmt.Sprintf("sixel-file:%s:%d:%d", item.Path, maxPxW, maxPxH)
+				var entry cachedImagePreview
+				ok := false
+				if entry, ok = sixelPreviewCache[cacheKey]; !ok {
+					if seq, iw, ih, ok2 := renderSixelFile(item.Path, maxPxW, maxPxH); ok2 {
+						entry = cachedImagePreview{art: seq, w: iw, h: ih}
+						sixelPreviewCache[cacheKey] = entry
+						ok = true
+					}
+				}
+				if ok {
+					dimLine := subStyle.Render(fmt.Sprintf("%dx%d px (Sixel)  •  Ctrl+C copy path  •  Ctrl+O open folder", entry.w, entry.h))
+					top := lipgloss.JoinVertical(lipgloss.Left, header, metaLine, dimLine, divider, "")
+					return top, 0, &sixelPlacement{rowOffset: lipgloss.Height(top), seq: entry.art}
+				}
+			}
+			maxW := max(16, width-6)
+			maxH := max(8, (height-9)*2)
+			if art, imgW, imgH, ok := renderImagePreview(item.Path, maxW, maxH); ok {
+				dimLine := subStyle.Render(fmt.Sprintf("%dx%d px  •  Ctrl+C copy path  •  Ctrl+O open folder", imgW, imgH))
+				return lipgloss.JoinVertical(lipgloss.Left, header, metaLine, dimLine, divider, "", art), 0, nil
+			}
+		}
 		body := readfilepreview(item.Path, 500)
 		headerLines := 1 + lipgloss.Height(metaLine) + 3
 		availLines := max(3, height-headerLines)
@@ -239,18 +297,54 @@ func renderPreviewPane(item SearchItem, query, activeLogs, clipText string, widt
 			Padding(0, 1).
 			Width(max(16, width-4)).
 			Render(textStyle.Width(max(12, width-8)).Render(body))
-		out = lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", logBox, "", subStyle.Render("Ctrl+X: Stop process   •   Ctrl+Y: Copy command"))
+		out = lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", logBox, "", subStyle.Render("Ctrl+X: Stop process   •   Ctrl+C: Copy command"))
 
 	case "clip":
 		header := accent.Render("⎘  Clipboard Entry #" + item.SessionID)
 		if item.Binary == "true" {
-			infoBox := lipgloss.NewStyle().
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(lipgloss.Color("#45475a")).
-				Padding(1, 1).
-				Width(max(16, width-4)).
-				Render(textStyle.Render(item.Title + "\n\nBinary/Image payload — press Enter to restore to Wayland clipboard."))
-			out = lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", infoBox)
+			if supportsSixel() {
+				maxPxW := max(80, (width-6)*8)
+				maxPxH := max(64, (height-9)*16)
+				cacheKey := fmt.Sprintf("sixel-clip:%s:%d:%d", item.SessionID, maxPxW, maxPxH)
+				var entry cachedImagePreview
+				ok := false
+				if entry, ok = sixelPreviewCache[cacheKey]; !ok {
+					if raw, err := exec.Command("cliphist", "decode", item.SessionID).Output(); err == nil {
+						if seq, iw, ih, ok2 := renderSixelBytes(raw, maxPxW, maxPxH); ok2 {
+							entry = cachedImagePreview{art: seq, w: iw, h: ih}
+							sixelPreviewCache[cacheKey] = entry
+							ok = true
+						}
+					}
+				}
+				if ok {
+					dimLine := subStyle.Render(fmt.Sprintf("%dx%d px (Sixel)  •  Enter: Restore to clipboard", entry.w, entry.h))
+					top := lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", dimLine, "")
+					return top, 0, &sixelPlacement{rowOffset: lipgloss.Height(top), seq: entry.art}
+				}
+			}
+			maxW := max(16, width-6)
+			maxH := max(8, (height-9)*2)
+			cacheKey := fmt.Sprintf("img:%s:%d:%d", item.SessionID, maxW, maxH)
+			if cached, ok := clipPreviewCache[cacheKey]; ok {
+				out = lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", cached)
+			} else if raw, err := exec.Command("cliphist", "decode", item.SessionID).Output(); err == nil {
+				if art, imgW, imgH, ok := renderImageBytes(raw, maxW, maxH); ok {
+					dimLine := subStyle.Render(fmt.Sprintf("%dx%d px  •  Enter: Restore to clipboard", imgW, imgH))
+					rendered := lipgloss.JoinVertical(lipgloss.Left, dimLine, "", art)
+					clipPreviewCache[cacheKey] = rendered
+					out = lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", rendered)
+				}
+			}
+			if out == "" {
+				infoBox := lipgloss.NewStyle().
+					Border(lipgloss.RoundedBorder()).
+					BorderForeground(lipgloss.Color("#45475a")).
+					Padding(1, 1).
+					Width(max(16, width-4)).
+					Render(textStyle.Render(item.Title + "\n\nBinary/Image payload — press Enter to restore to Wayland clipboard."))
+				out = lipgloss.JoinVertical(lipgloss.Left, header, subStyle.Render(item.Sub), "", divider, "", infoBox)
+			}
 		} else {
 			body := clipText
 			if body == "" {
@@ -262,9 +356,9 @@ func renderPreviewPane(item SearchItem, query, activeLogs, clipText string, widt
 			visible, s, end, total, ms := sliceScrollableText(wrapped, scroll, availLines)
 			maxScroll = ms
 
-			subLine := "Enter: Open full view   •   Ctrl+Y: Copy   •   Ctrl+X: Delete"
+			subLine := "Enter: Open full view   •   Ctrl+C: Copy   •   Ctrl+X: Delete"
 			if maxScroll > 0 {
-				subLine = fmt.Sprintf("Lines %d-%d/%d (PgUp/PgDn)   •   Enter: Open   •   Ctrl+Y: Copy", s+1, end, total)
+				subLine = fmt.Sprintf("Lines %d-%d/%d (PgUp/PgDn)   •   Enter: Open   •   Ctrl+C: Copy", s+1, end, total)
 			}
 
 			clipBox := lipgloss.NewStyle().
@@ -317,11 +411,11 @@ func renderPreviewPane(item SearchItem, query, activeLogs, clipText string, widt
 	if lines := strings.Split(out, "\n"); len(lines) > height {
 		if maxScroll == 0 {
 			visible, _, _, _, ms := sliceScrollableText(out, scroll, height)
-			return visible, ms
+			return visible, ms, nil
 		}
 		out = strings.Join(lines[:height], "\n")
 	}
-	return out, maxScroll
+	return out, maxScroll, nil
 }
 
 func renderInitialsBox(title string) string {
@@ -367,10 +461,87 @@ func renderIconBlocks(iconName, title string, w, h int) string {
 	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
 
+	out := encodeHalfBlocks(dst, w, h)
+	iconCache[key] = out
+	return out
+}
+
+func isImageFile(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func renderImagePreview(path string, maxW, maxH int) (string, int, int, bool) {
+	key := fmt.Sprintf("%s:%d:%d", path, maxW, maxH)
+	if cached, ok := imagePreviewCache[key]; ok {
+		return cached.art, cached.w, cached.h, true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	defer f.Close()
+
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	art, imgW, imgH, ok := scaleAndEncodeImage(src, maxW, maxH)
+	if !ok {
+		return "", 0, 0, false
+	}
+	imagePreviewCache[key] = cachedImagePreview{art: art, w: imgW, h: imgH}
+	return art, imgW, imgH, true
+}
+
+func renderImageBytes(raw []byte, maxW, maxH int) (string, int, int, bool) {
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", 0, 0, false
+	}
+	return scaleAndEncodeImage(src, maxW, maxH)
+}
+
+func scaleAndEncodeImage(src image.Image, maxW, maxH int) (string, int, int, bool) {
+	b := src.Bounds()
+	imgW, imgH := b.Dx(), b.Dy()
+	if imgW <= 0 || imgH <= 0 {
+		return "", 0, 0, false
+	}
+
+	w, h := imgW, imgH
+	if w > maxW {
+		h = h * maxW / w
+		w = maxW
+	}
+	if h > maxH {
+		w = w * maxH / h
+		h = maxH
+	}
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	if h%2 != 0 {
+		h--
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	return encodeHalfBlocks(dst, w, h), imgW, imgH, true
+}
+
+func encodeHalfBlocks(dst *image.RGBA, w, h int) string {
 	var sb strings.Builder
-	for y := 0; y < h; y += 2 {
+	for y := 0; y+1 < h; y += 2 {
 		for x := 0; x < w; x++ {
 			r1, g1, b1, a1 := dst.At(x, y).RGBA()
 			r2, g2, b2, a2 := dst.At(x, y+1).RGBA()
@@ -394,36 +565,5 @@ func renderIconBlocks(iconName, title string, w, h int) string {
 			sb.WriteByte('\n')
 		}
 	}
-
-	out := sb.String()
-	iconCache[key] = out
-	return out
-}
-
-func runtimeStatus(binary string) string {
-	if binary == "" {
-		return "○ Status unknown"
-	}
-	out, err := exec.Command("pgrep", "-x", binary).Output()
-	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
-		return "○ Not running"
-	}
-	pids := strings.Fields(string(out))
-	pid := pids[0]
-
-	var memStr string
-	if statusBytes, err := os.ReadFile(filepath.Join("/proc", pid, "status")); err == nil {
-		for _, line := range strings.Split(string(statusBytes), "\n") {
-			if strings.HasPrefix(line, "VmRSS:") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
-						memStr = fmt.Sprintf(", %.0f MB RAM", kb/1024.0)
-					}
-				}
-				break
-			}
-		}
-	}
-	return fmt.Sprintf("● Running (PID %s%s)", pid, memStr)
+	return sb.String()
 }

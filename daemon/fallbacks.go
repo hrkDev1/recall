@@ -63,8 +63,8 @@ func buildFallbackItems(rawQuery string) []SearchItem {
 		items = append(items, SearchItem{
 			Type:  "tool",
 			Title: "Open URL: " + targetURL,
-			Sub:   targetURL,
-			Exec:  fmt.Sprintf("xdg-open %q", targetURL),
+			Sub:   targetURL + " (new tab)",
+			Exec:  openURLCmd(targetURL),
 		})
 	}
 

@@ -78,11 +78,13 @@ func resolvePythonBin(root string) string {
 }
 
 type ToolEntry struct {
-	Label string
-	Cmd   string
+	Label    string
+	Cmd      string
+	Terminal bool
 }
 type Config struct {
 	Watch       []string
+	IncludeExt  map[string]bool
 	ExcludeExt  map[string]bool
 	IgnoreDirs  map[string]bool
 	IgnoreFiles []string
@@ -140,6 +142,7 @@ func loadConfig() Config {
 		cfgPath = filepath.Join(projectDir, "config")
 	}
 	cfg := Config{
+		IncludeExt: make(map[string]bool),
 		ExcludeExt: make(map[string]bool),
 		IgnoreDirs: map[string]bool{
 			".git": true, "node_modules": true, "__pycache__": true, ".venv": true, "venv": true,
@@ -165,6 +168,8 @@ func loadConfig() Config {
 		switch section {
 		case "watch":
 			cfg.Watch = append(cfg.Watch, expandHome(line))
+		case "include_ext":
+			cfg.IncludeExt[strings.ToLower(line)] = true
 		case "exclude_ext":
 			cfg.ExcludeExt[strings.ToLower(line)] = true
 		case "ignore_dirs":
@@ -172,10 +177,12 @@ func loadConfig() Config {
 		case "ignore_files":
 			cfg.IgnoreFiles = append(cfg.IgnoreFiles, line)
 		case "tools":
-			if parts := strings.SplitN(line, "|", 2); len(parts) == 2 {
+			if parts := strings.SplitN(line, "|", 3); len(parts) >= 2 {
+				term := len(parts) == 3 && strings.EqualFold(strings.TrimSpace(parts[2]), "terminal")
 				cfg.Tools = append(cfg.Tools, ToolEntry{
-					Label: strings.TrimSpace(parts[0]),
-					Cmd:   strings.TrimSpace(parts[1]),
+					Label:    strings.TrimSpace(parts[0]),
+					Cmd:      strings.TrimSpace(parts[1]),
+					Terminal: term,
 				})
 			}
 		case "settings":
@@ -213,6 +220,9 @@ func shouldIndex(path string, cfg Config) bool {
 		}
 	}
 	ext := strings.ToLower(filepath.Ext(base))
+	if len(cfg.IncludeExt) > 0 && !cfg.IncludeExt[ext] {
+		return false
+	}
 	if ext != "" && cfg.ExcludeExt[ext] {
 		return false
 	}
@@ -224,7 +234,7 @@ func shouldIndex(path string, cfg Config) bool {
 	return true
 }
 
-func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecency *FreStore, sup *Supervisor, paths *PathResolver) []SearchItem {
+func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecency *FreStore, sup *Supervisor, paths *PathResolver, wifiCache *WifiCache, zenCache *ZenCache) []SearchItem {
 	q := strings.ToLower(strings.TrimSpace(query))
 	var out []SearchItem
 	seen := make(map[string]bool)
@@ -236,7 +246,7 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 			out = append(out, item)
 		}
 	}
-	if sup != nil {
+	if q != "" && sup != nil {
 		for _, item := range sup.ListItems(query) {
 			addUnique(item)
 		}
@@ -263,18 +273,20 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 		}
 	}
 
-	for _, clipItem := range listClipboardItems(query, 20) {
-		addUnique(clipItem)
-	}
-
 	if q != "" {
+		for _, clipItem := range listClipboardItems(query, 20) {
+			addUnique(clipItem)
+		}
+		isSSQuery := q == "ss" || strings.Contains("screenshot", q) || strings.Contains("screenshots", q)
 		for _, t := range cfg.Tools {
-			if strings.Contains(strings.ToLower(t.Label), q) {
+			lowerLabel := strings.ToLower(t.Label)
+			if strings.Contains(lowerLabel, q) || (q == "ss" && strings.Contains(lowerLabel, "screenshot")) {
 				addUnique(SearchItem{
-					Type:  "tool",
-					Title: t.Label,
-					Sub:   t.Cmd,
-					Exec:  t.Cmd,
+					Type:     "tool",
+					Title:    t.Label,
+					Sub:      t.Cmd,
+					Exec:     t.Cmd,
+					Terminal: t.Terminal,
 				})
 			}
 		}
@@ -299,6 +311,33 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 				}
 			}
 		}
+
+		for _, wdir := range cfg.Watch {
+			entries, err := os.ReadDir(wdir)
+			if err != nil {
+				continue
+			}
+			dirMatch := isSSQuery && strings.Contains(strings.ToLower(wdir), "screenshot")
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				ext := strings.ToLower(filepath.Ext(ent.Name()))
+				if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" && ext != ".webp" {
+					continue
+				}
+				if dirMatch || strings.Contains(strings.ToLower(ent.Name()), q) {
+					fpath := filepath.Join(wdir, ent.Name())
+					addUnique(SearchItem{
+						Type:  "file",
+						Title: ent.Name(),
+						Sub:   fpath,
+						Path:  fpath,
+						Exec:  fmt.Sprintf(`xdg-open %q`, fpath),
+					})
+				}
+			}
+		}
 	}
 
 	if strings.HasPrefix(q, ">") || strings.HasPrefix(q, "=") {
@@ -306,17 +345,103 @@ func fastSearch(query string, cfg Config, db *sql.DB, appCache *AppCache, frecen
 	}
 
 	rankSearchItems(out, q, frecency)
-	if q == "" && len(out) > 15 {
-		out = out[:15]
-	} else if q != "" {
-		if paths != nil {
-			if execItem, ok := paths.DetectSearchItem(query); ok {
-				addUnique(execItem)
+	if q == "" {
+		if len(out) > 15 {
+			out = out[:15]
+		}
+		var toolItems []SearchItem
+		for _, t := range cfg.Tools {
+			toolItems = append(toolItems, SearchItem{
+				Type:     "tool",
+				Title:    t.Label,
+				Sub:      t.Cmd,
+				Exec:     t.Cmd,
+				Terminal: t.Terminal,
+			})
+		}
+		rankSearchItems(toolItems, "", frecency)
+		for _, ti := range toolItems {
+			addUnique(ti)
+		}
+		if sup != nil {
+			for _, task := range sup.ListItems("") {
+				addUnique(task)
 			}
 		}
-		for _, fb := range buildFallbackItems(query) {
-			addUnique(fb)
+		for _, clip := range listClipboardItems("", 15) {
+			addUnique(clip)
 		}
+		fileCount := 0
+		if db != nil {
+			if rows, err := db.Query("SELECT path FROM files ORDER BY mtime DESC LIMIT 15"); err == nil {
+				defer rows.Close()
+				for rows.Next() && fileCount < 15 {
+					var fpath string
+					if err := rows.Scan(&fpath); err == nil {
+						fname := filepath.Base(fpath)
+						addUnique(SearchItem{
+							Type:  "file",
+							Title: fname,
+							Sub:   fpath,
+							Path:  fpath,
+							Exec:  fmt.Sprintf(`xdg-open %q`, fpath),
+						})
+						fileCount++
+					}
+				}
+			}
+		}
+		for _, wdir := range cfg.Watch {
+			if fileCount >= 15 {
+				break
+			}
+			if !strings.Contains(strings.ToLower(wdir), "screenshot") {
+				continue
+			}
+			entries, err := os.ReadDir(wdir)
+			if err != nil {
+				continue
+			}
+			for i := len(entries) - 1; i >= 0 && fileCount < 15; i-- {
+				ent := entries[i]
+				if ent.IsDir() {
+					continue
+				}
+				ext := strings.ToLower(filepath.Ext(ent.Name()))
+				if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" && ext != ".webp" {
+					continue
+				}
+				fpath := filepath.Join(wdir, ent.Name())
+				addUnique(SearchItem{
+					Type:  "file",
+					Title: ent.Name(),
+					Sub:   fpath,
+					Path:  fpath,
+					Exec:  fmt.Sprintf(`xdg-open %q`, fpath),
+				})
+				fileCount++
+			}
+		}
+		return out
+	}
+
+	if wifiCache != nil {
+		for _, w := range wifiCache.Search(q) {
+			addUnique(w)
+		}
+	}
+	if zenCache != nil {
+		for _, z := range zenCache.Search(q) {
+			addUnique(z)
+		}
+	}
+	if paths != nil {
+		if execItem, ok := paths.DetectSearchItem(query); ok {
+			addUnique(execItem)
+		}
+	}
+	for _, fb := range buildFallbackItems(query) {
+		addUnique(fb)
 	}
 	return out
 }
@@ -421,7 +546,7 @@ func (w *DeepWorker) Query(query string, top int) []SearchItem {
 	return resp.Results
 }
 
-func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver) {
+func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver, wifiCache *WifiCache, zenCache *ZenCache) {
 	_ = os.Remove(socketPath)
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
@@ -529,13 +654,25 @@ func startSocketServer(cfg Config, db *sql.DB, worker *DeepWorker, appCache *App
 					_ = deleteClipboardItem(req.SessionID)
 					_, _ = c.Write([]byte(`{"results":[]}` + "\n"))
 					continue
+				case "toggle_fav":
+					msg := "only apps & tools can be pinned"
+					if req.Item != nil && (req.Item.Type == "app" || req.Item.Type == "tool") {
+						if fre.ToggleFavorite(*req.Item) {
+							msg = "pinned"
+						} else {
+							msg = "unpinned"
+						}
+					}
+					b, _ := json.Marshal(SearchResponse{Logs: msg})
+					_, _ = c.Write(append(b, '\n'))
+					continue
 				}
 
 				var results []SearchItem
 				if req.Mode == "deep" {
-					results = deepsearchhelper(req.Query, cfg, db, worker, appCache, fre, sup, paths)
+					results = deepsearchhelper(req.Query, cfg, db, worker, appCache, fre, sup, paths, wifiCache, zenCache)
 				} else {
-					results = fastSearch(req.Query, cfg, db, appCache, fre, sup, paths)
+					results = fastSearch(req.Query, cfg, db, appCache, fre, sup, paths, wifiCache, zenCache)
 				}
 
 				respBytes, _ := json.Marshal(SearchResponse{Results: results})
@@ -673,14 +810,19 @@ func main() {
 	fre := loadFStore()
 	sup := newSupervisor()
 	paths := newresolve()
+	wifiCache := newWifiCache()
+	zenCache := newZenCache()
 
-	go startSocketServer(cfg, db, worker, appCache, fre, sup, paths)
+	go startSocketServer(cfg, db, worker, appCache, fre, sup, paths, wifiCache, zenCache)
 	startWatcher(cfg)
 }
 
-func deepsearchhelper(query string, cfg Config, db *sql.DB, worker *DeepWorker, appcache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver) []SearchItem {
+func deepsearchhelper(query string, cfg Config, db *sql.DB, worker *DeepWorker, appcache *AppCache, fre *FreStore, sup *Supervisor, paths *PathResolver, wifiCache *WifiCache, zenCache *ZenCache) []SearchItem {
 	q := strings.ToLower(strings.TrimSpace(query))
-	base := fastSearch(query, cfg, db, appcache, fre, sup, paths)
+	if strings.HasPrefix(q, ">") || strings.HasPrefix(q, "=") {
+		return buildFallbackItems(query)
+	}
+	base := fastSearch(query, cfg, db, appcache, fre, sup, paths, wifiCache, zenCache)
 	seen := make(map[string]bool, len(base))
 	for _, item := range base {
 		seen[itemfrekey(item)] = true
@@ -840,7 +982,7 @@ func buildGuiEnv() []string {
 	if out, err := exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Output(); err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			if k, v, ok := strings.Cut(line, "="); ok && k != "" {
-				setEnv(k, v, sessionEnvKeys[k])
+				setEnv(k, unquoteSystemdEnv(v), sessionEnvKeys[k])
 			}
 		}
 	}
@@ -975,5 +1117,6 @@ func executeItem(target SearchItem, appCache *AppCache) {
 	if target.WorkDir != "" {
 		cmd.Dir = target.WorkDir
 	}
+	cmd.Env = buildAppEnv(target)
 	startDetachedCmd(cmd, target.Title)
 }

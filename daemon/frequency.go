@@ -17,30 +17,35 @@ type FRecord struct {
 }
 
 type FreStore struct {
-	mu      sync.RWMutex
-	path    string
-	Records map[string]FRecord `json:"records"`
+	mu        sync.RWMutex
+	path      string
+	Records   map[string]FRecord `json:"records"`
+	Favorites map[string]bool    `json:"favorites,omitempty"`
 }
 
 func loadFStore() *FreStore {
 	home, _ := os.UserHomeDir()
 	p := filepath.Join(home, ".ctx", "fre.json")
 	fs := &FreStore{
-		path:    p,
-		Records: make(map[string]FRecord),
+		path:      p,
+		Records:   make(map[string]FRecord),
+		Favorites: make(map[string]bool),
 	}
 	if raw, err := os.ReadFile(p); err == nil {
 		_ = json.Unmarshal(raw, fs)
 		if fs.Records == nil {
 			fs.Records = make(map[string]FRecord)
 		}
+		if fs.Favorites == nil {
+			fs.Favorites = make(map[string]bool)
+		}
 	}
 	return fs
 }
 
 func itemfrekey(item SearchItem) string {
-	if item.Type == "clip" && item.SessionID != "" {
-		return "clip:" + item.SessionID
+	if item.SessionID != "" && (item.Type == "clip" || item.Type == "proc" || item.Type == "exec") {
+		return item.Type + ":" + item.SessionID
 	}
 	if item.DesktopID != "" {
 		return "app:" + item.DesktopID
@@ -70,23 +75,65 @@ func (fs *FreStore) RecordLaunch(item SearchItem) {
 	}
 }
 
+func (fs *FreStore) ToggleFavorite(item SearchItem) bool {
+	if fs == nil || (item.Type != "app" && item.Type != "tool") {
+		return false
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.Favorites == nil {
+		fs.Favorites = make(map[string]bool)
+	}
+	key := itemfrekey(item)
+	nowFav := !fs.Favorites[key]
+	if nowFav {
+		fs.Favorites[key] = true
+	} else {
+		delete(fs.Favorites, key)
+	}
+	_ = os.MkdirAll(filepath.Dir(fs.path), 0o755)
+	if data, err := json.MarshalIndent(fs, "", "  "); err == nil {
+		_ = os.WriteFile(fs.path, data, 0o644)
+	}
+	return nowFav
+}
+
+func (fs *FreStore) IsFavorite(item SearchItem) bool {
+	if fs == nil || (item.Type != "app" && item.Type != "tool") {
+		return false
+	}
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.Favorites[itemfrekey(item)]
+}
+
+func (fs *FreStore) scoreAt(item SearchItem, now int64) float64 {
+	if fs == nil {
+		return 0
+	}
+	boost := 0.0
+	if (item.Type == "app" || item.Type == "tool") && fs.Favorites[itemfrekey(item)] {
+		boost = 10000.0
+	}
+	rec, ok := fs.Records[itemfrekey(item)]
+	if !ok || rec.Count == 0 {
+		return boost
+	}
+	age := float64(now-rec.LastUsed) / 3600.0
+	if age < 0 {
+		age = 0
+	}
+	recw := 1.0 / (1.0 + age/72.0)
+	return boost + (1.0+math.Log2(float64(rec.Count)))*recw*25.0
+}
+
 func (fs *FreStore) Score(item SearchItem) float64 {
 	if fs == nil {
 		return 0
 	}
 	fs.mu.RLock()
-	rec, ok := fs.Records[itemfrekey(item)]
-	fs.mu.RUnlock()
-
-	if !ok || rec.Count == 0 {
-		return 0
-	}
-	age := float64(time.Now().Unix()-rec.LastUsed) / 3600.0
-	if age < 0 {
-		age = 0
-	}
-	recw := 1.0 / (1.0 + age/72.0)
-	return (1.0 + math.Log2(float64(rec.Count))) * recw * 25.0
+	defer fs.mu.RUnlock()
+	return fs.scoreAt(item, time.Now().Unix())
 }
 
 func matchQualityScore(item SearchItem, q string) float64 {
@@ -94,6 +141,14 @@ func matchQualityScore(item SearchItem, q string) float64 {
 		return 0
 	}
 	title := strings.ToLower(item.Title)
+	if item.Type == "tool" {
+		if idx := strings.Index(title, ": "); idx != -1 {
+			title = title[idx+2:]
+		}
+		if q == "ss" && strings.Contains(strings.ToLower(item.Title), "screenshot") {
+			return 75.0
+		}
+	}
 	sub := strings.ToLower(item.Sub)
 
 	switch {
@@ -111,12 +166,60 @@ func matchQualityScore(item SearchItem, q string) float64 {
 }
 
 func rankSearchItems(items []SearchItem, q string, fs *FreStore) {
-	sort.SliceStable(items, func(i, j int) bool {
-		si := matchQualityScore(items[i], q) + fs.Score(items[i])
-		sj := matchQualityScore(items[j], q) + fs.Score(items[j])
-		if si != sj {
-			return si > sj
+	if len(items) <= 1 {
+		return
+	}
+	type scoredItem struct {
+		item  SearchItem
+		score float64
+		lower string
+	}
+	now := time.Now().Unix()
+	scored := make([]scoredItem, len(items))
+	if fs != nil {
+		fs.mu.RLock()
+	}
+	for i, it := range items {
+		scored[i] = scoredItem{
+			item:  it,
+			score: matchQualityScore(it, q) + fs.scoreAt(it, now),
+			lower: strings.ToLower(it.Title),
 		}
-		return strings.ToLower(items[i].Title) < strings.ToLower(items[j].Title)
+	}
+	if fs != nil {
+		fs.mu.RUnlock()
+	}
+
+	typePriority := func(t string) int {
+		switch t {
+		case "app":
+			return 0
+		case "tool":
+			return 1
+		case "exec", "proc":
+			return 2
+		case "clip":
+			return 3
+		case "note":
+			return 4
+		case "file":
+			return 5
+		default:
+			return 6
+		}
+	}
+
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		pi, pj := typePriority(scored[i].item.Type), typePriority(scored[j].item.Type)
+		if pi != pj {
+			return pi < pj
+		}
+		return scored[i].lower < scored[j].lower
 	})
+	for i, s := range scored {
+		items[i] = s.item
+	}
 }

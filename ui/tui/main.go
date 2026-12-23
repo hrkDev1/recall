@@ -103,6 +103,16 @@ var categoryTabs = []struct {
 	{"clip", "Clip"},
 }
 
+type procStatusMsg struct {
+	key    string
+	status string
+}
+
+type procCacheEntry struct {
+	status    string
+	fetchedAt time.Time
+}
+
 type model struct {
 	query           string
 	cursor          int
@@ -128,6 +138,7 @@ type model struct {
 	clipViewBinary  bool
 	clipViewScroll  int
 	clipCopiedUntil time.Time
+	procCache       map[string]procCacheEntry
 }
 
 func sendDaemonRPC(req SearchRequest) (SearchResponse, error) {
@@ -321,8 +332,51 @@ func (m *model) scrollPreviewDown(step int) {
 	paneHeight := max(12, h-7)
 	leftWidth := (w - 4) / 2
 	rightWidth := w - leftWidth - 4
-	_, maxScroll := renderPreviewPane(m.filteredItems[m.cursor], m.query, m.activeLogs, m.clipPreviewText, rightWidth-2, paneHeight, m.previewScroll)
+	_, maxScroll, _ := renderPreviewPane(m.filteredItems[m.cursor], m.query, m.activeLogs, m.clipPreviewText, m.currentProcStatus(), rightWidth-2, paneHeight, m.previewScroll)
 	m.previewScroll = min(maxScroll, m.previewScroll+step)
+}
+
+func procCacheKey(item SearchItem) string {
+	if item.DesktopID != "" {
+		return item.DesktopID
+	}
+	if item.Binary != "" {
+		return item.Binary
+	}
+	return item.Title
+}
+
+func (m model) currentProcStatus() string {
+	if len(m.filteredItems) == 0 || m.cursor >= len(m.filteredItems) {
+		return ""
+	}
+	item := m.filteredItems[m.cursor]
+	if item.Type != "app" || m.procCache == nil {
+		return ""
+	}
+	if entry, ok := m.procCache[procCacheKey(item)]; ok {
+		return entry.status
+	}
+	return ""
+}
+
+func (m model) maybeFetchProcStatus() tea.Cmd {
+	if len(m.filteredItems) == 0 || m.cursor >= len(m.filteredItems) {
+		return nil
+	}
+	item := m.filteredItems[m.cursor]
+	if item.Type != "app" {
+		return nil
+	}
+	key := procCacheKey(item)
+	if m.procCache != nil {
+		if entry, ok := m.procCache[key]; ok && time.Since(entry.fetchedAt) < 2*time.Second {
+			return nil
+		}
+	}
+	return func() tea.Msg {
+		return procStatusMsg{key: key, status: inspectAppProcess(item)}
+	}
 }
 
 func (m model) Init() tea.Cmd {
@@ -475,6 +529,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 
+	case procStatusMsg:
+		if m.procCache == nil {
+			m.procCache = make(map[string]procCacheEntry)
+		}
+		m.procCache[msg.key] = procCacheEntry{status: msg.status, fetchedAt: time.Now()}
+		return m, nil
+
 	case debounceMsg:
 		if msg.seq == m.seq && strings.TrimSpace(msg.query) != "" {
 			m.searching = true
@@ -497,7 +558,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastLatencyMs = msg.latencyMs
 		m.allResults = msg.results
 		m.rebuildItems()
-		return m, m.syncLogPolling()
+		return m, tea.Batch(m.syncLogPolling(), m.maybeFetchProcStatus())
 
 	case logsMsg:
 		if msg.sessionID == m.activeLogID && msg.err == nil {
@@ -526,38 +587,90 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyEsc:
 			return m, tea.Quit
 
-		case tea.KeyCtrlC:
-			if m.query != "" {
-				m.query = ""
-				m.cursor = 0
-				m.previewScroll = 0
-				m.seq++
-				m.searching = false
-				return m, queryDaemon("", "fast")
+		case tea.KeyCtrlC, tea.KeyCtrlY:
+			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
+				target := m.filteredItems[m.cursor]
+				if target.Type == "clip" {
+					fallback := target.Title
+					if m.clipPreviewID == target.SessionID && m.clipPreviewText != "" {
+						fallback = m.clipPreviewText
+					}
+					if err := copyClipItem(target.SessionID, fallback, target.Binary == "true"); err != nil {
+						m.statusBanner = err.Error()
+					} else {
+						m.statusBanner = "copied to clipboard"
+					}
+					return m, nil
+				}
+				clip := target.Path
+				if clip == "" {
+					clip = target.Exec
+				}
+				if err := copyTextToClipboard(clip); err != nil {
+					m.statusBanner = err.Error()
+				} else {
+					m.statusBanner = "copied to clipboard"
+				}
 			}
-			return m, tea.Quit
+			return m, nil
+
+		case tea.KeyCtrlF:
+			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
+				target := m.filteredItems[m.cursor]
+				if target.Type != "app" && target.Type != "tool" {
+					m.statusBanner = "only apps & tools can be pinned"
+					return m, nil
+				}
+				if resp, err := sendDaemonRPC(SearchRequest{Action: "toggle_fav", Item: &target}); err == nil {
+					if resp.Logs == "pinned" {
+						m.statusBanner = "★ pinned"
+					} else {
+						m.statusBanner = resp.Logs
+					}
+					if strings.TrimSpace(m.query) == "" {
+						return m, queryDaemon("", "fast")
+					}
+					return m, queryDaemon(m.query, "fast")
+				}
+			}
+			return m, nil
+
+		case tea.KeyCtrlB:
+			for idx, tab := range categoryTabs {
+				if tab.Key == "proc" {
+					m.activeTab = idx
+					break
+				}
+			}
+			m.query = ""
+			m.cursor = 0
+			m.previewScroll = 0
+			m.seq++
+			m.searching = false
+			m.rebuildItems()
+			return m, tea.Batch(queryDaemon("", "fast"), m.syncLogPolling())
 
 		case tea.KeyTab:
 			m.cycleTab(1)
-			return m, m.syncLogPolling()
+			return m, tea.Batch(m.syncLogPolling(), m.maybeFetchProcStatus())
 
 		case tea.KeyShiftTab:
 			m.cycleTab(-1)
-			return m, m.syncLogPolling()
+			return m, tea.Batch(m.syncLogPolling(), m.maybeFetchProcStatus())
 
 		case tea.KeyUp, tea.KeyCtrlP:
 			if len(m.filteredItems) > 0 {
 				m.cursor = (m.cursor - 1 + len(m.filteredItems)) % len(m.filteredItems)
 				m.previewScroll = 0
 			}
-			return m, m.syncLogPolling()
+			return m, tea.Batch(m.syncLogPolling(), m.maybeFetchProcStatus())
 
 		case tea.KeyDown, tea.KeyCtrlN:
 			if len(m.filteredItems) > 0 {
 				m.cursor = (m.cursor + 1) % len(m.filteredItems)
 				m.previewScroll = 0
 			}
-			return m, m.syncLogPolling()
+			return m, tea.Batch(m.syncLogPolling(), m.maybeFetchProcStatus())
 
 		case tea.KeyPgUp, tea.KeyCtrlU:
 			step := max(3, (m.height-7)/2)
@@ -591,7 +704,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, queryDaemon(m.query, "fast")
 				}
 			}
-			return m, nil
+			return m, m.maybeFetchProcStatus()
 
 		case tea.KeyEnter:
 			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
@@ -671,33 +784,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					_ = cmd.Start()
 				}
 				return m, tea.Quit
-			}
-			return m, nil
-
-		case tea.KeyCtrlY:
-			if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
-				target := m.filteredItems[m.cursor]
-				if target.Type == "clip" {
-					fallback := target.Title
-					if m.clipPreviewID == target.SessionID && m.clipPreviewText != "" {
-						fallback = m.clipPreviewText
-					}
-					if err := copyClipItem(target.SessionID, fallback, target.Binary == "true"); err != nil {
-						m.statusBanner = err.Error()
-					} else {
-						m.statusBanner = "copied to clipboard"
-					}
-					return m, nil
-				}
-				clip := target.Path
-				if clip == "" {
-					clip = target.Exec
-				}
-				if err := copyTextToClipboard(clip); err != nil {
-					m.statusBanner = err.Error()
-				} else {
-					m.statusBanner = "copied to clipboard"
-				}
 			}
 			return m, nil
 
@@ -958,8 +1044,9 @@ func (m model) View() string {
 		Render(strings.Join(itemBlocks, "\n"))
 
 	var rightBody string
+	var sixel *sixelPlacement
 	if len(m.filteredItems) > 0 && m.cursor < len(m.filteredItems) {
-		rightBody, _ = renderPreviewPane(m.filteredItems[m.cursor], m.query, m.activeLogs, m.clipPreviewText, rightWidth-2, paneHeight, m.previewScroll)
+		rightBody, _, sixel = renderPreviewPane(m.filteredItems[m.cursor], m.query, m.activeLogs, m.clipPreviewText, m.currentProcStatus(), rightWidth-2, paneHeight, m.previewScroll)
 	} else {
 		rightBody = lipgloss.NewStyle().Foreground(dim).Render("Select an item to preview.")
 	}
@@ -983,16 +1070,22 @@ func (m model) View() string {
 		Render(counter)
 
 	keysHelp := lipgloss.NewStyle().Foreground(dim).Render(
-		"↑↓ navigate • PgUp/PgDn scroll • Enter open • Tab category • Ctrl+C clear/quit • Ctrl+Y copy • Esc quit",
+		"↑↓ nav • Enter open • Tab cat • Ctrl+F pin • Ctrl+B tasks • Ctrl+C copy • Esc quit",
 	)
 	footerPad := max(1, m.width-2-lipgloss.Width(keysHelp)-lipgloss.Width(counterPill))
 	footer := keysHelp + strings.Repeat(" ", footerPad) + counterPill
 
-	return lipgloss.JoinVertical(lipgloss.Left,
+	frame := lipgloss.JoinVertical(lipgloss.Left,
 		searchBar,
 		lipgloss.JoinHorizontal(lipgloss.Top, leftPane, rightPane),
 		footer,
 	)
+	if sixel != nil && sixel.seq != "" {
+		row := lipgloss.Height(searchBar) + 2 + sixel.rowOffset
+		col := leftWidth + 5
+		frame += fmt.Sprintf("\x1b7\x1b[%d;%dH%s\x1b8", row, col, sixel.seq)
+	}
+	return frame
 }
 
 func main() {

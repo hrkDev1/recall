@@ -1,13 +1,11 @@
 package main
 
 import (
-	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -149,10 +147,7 @@ func parseDesktopFile(path, desktopID string) (DesktopApp, bool) {
 			cleaned := strings.TrimSpace(fieldCodeRe.ReplaceAllString(v, ""))
 			cleaned = strings.ReplaceAll(cleaned, "%%", "%")
 			app.Exec = cleaned
-			fields := strings.Fields(cleaned)
-			if len(fields) > 0 {
-				app.Binary = filepath.Base(fields[0])
-			}
+			app.Binary = extractAppBinary(cleaned)
 		}
 	}
 	if entryType != "Application" || noDisplay || hidden || app.Name == "" || app.Exec == "" {
@@ -166,32 +161,37 @@ func parseDesktopFile(path, desktopID string) (DesktopApp, bool) {
 	return app, true
 }
 
-func runtimeStatus(binary string) string {
-	if binary == "" {
-		return "○ Status unknown"
+func extractAppBinary(cleanedExec string) string {
+	args := splitExecArgs(cleanedExec)
+	wrappers := map[string]bool{
+		"env": true, "nice": true, "ionice": true, "setsid": true,
+		"nohup": true, "dbus-launch": true, "prime-run": true,
+		"gamemoderun": true, "mangohud": true,
 	}
-	out, err := exec.Command("pgrep", "-x", binary).Output()
-	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
-		return "○ Not running"
-	}
-	pids := strings.Fields(string(out))
-	pid := pids[0]
-
-	var memStr string
-	if statusBytes, err := os.ReadFile(filepath.Join("/proc", pid, "status")); err == nil {
-		for _, line := range strings.Split(string(statusBytes), "\n") {
-			if strings.HasPrefix(line, "VmRSS:") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
-						memStr = fmt.Sprintf(", %.0f MB RAM", kb/1024.0)
-					}
+	i := 0
+	for i < len(args) {
+		base := filepath.Base(args[i])
+		if wrappers[base] {
+			i++
+			for i < len(args) && (strings.HasPrefix(args[i], "-") || strings.Contains(args[i], "=")) {
+				if (args[i] == "-u" || args[i] == "-n") && i+1 < len(args) {
+					i += 2
+					continue
 				}
-				break
+				i++
 			}
+			continue
 		}
+		if strings.Contains(args[i], "=") && !strings.HasPrefix(args[i], "/") {
+			i++
+			continue
+		}
+		return base
 	}
-	return fmt.Sprintf("● Running (PID %s%s)", pid, memStr)
+	if len(args) > 0 {
+		return filepath.Base(args[0])
+	}
+	return ""
 }
 
 type AppCache struct {

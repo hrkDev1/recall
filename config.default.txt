@@ -5,6 +5,28 @@
 ~/Downloads
 ~/Desktop
 ~/notes
+~/Pictures/Screenshots
+~/.ctx/wifi
+
+[include_ext]
+# Documents & Notes
+.md
+.txt
+.pdf
+.docx
+.rst
+.org
+.tex
+.rtf
+.csv
+# Config & Data
+.json
+.yaml
+.yml
+.toml
+.ini
+.conf
+.kdl
 
 [exclude_ext]
 .exe
@@ -47,9 +69,14 @@ yarn.lock
 
 [tools]
 Power: Shutdown | systemctl poweroff
-Power: Reboot | systemctl reboot 
-Power: Suspend | systemctl suspend 
+Power: Reboot | systemctl reboot
+Power: Suspend | systemctl suspend
+Power: Logout | loginctl terminate-session "$XDG_SESSION_ID" || loginctl terminate-user "$USER"
 Power: Lock Screen | loginctl lock-session
+System: Hardware Info | sh -c 'lscpu | head -n 20; echo "---"; free -h; echo "---"; lsblk -o NAME,SIZE,TYPE,MOUNTPOINT; read -p "Press Enter..."' | terminal
+Network: Save Wifi Configs | mkdir -p ~/.ctx/wifi && nmcli -t -f NAME,TYPE,DEVICE connection show | grep 802-11-wireless > ~/.ctx/wifi/profiles.txt
+Screenshot: Region (Save) | mkdir -p ~/Pictures/Screenshots && f=~/Pictures/Screenshots/ss-$(date +%Y%m%d-%H%M%S).png && grim -g "$(slurp)" "$f" && wl-copy < "$f"
+Screenshot: Fullscreen (Save) | mkdir -p ~/Pictures/Screenshots && f=~/Pictures/Screenshots/ss-$(date +%Y%m%d-%H%M%S).png && grim "$f" && wl-copy < "$f"
 
 
 [settings]

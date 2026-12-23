@@ -2,7 +2,8 @@ from pathlib import Path
 import shutil
 
 app_dir = Path(__file__).parent.parent
-config_path = app_dir / "config"
+user_config_path = Path.home() / ".ctx" / "config.txt"
+config_path = user_config_path if user_config_path.exists() else (app_dir / "config")
 db_path = app_dir / "index.db"
 vector_dir = app_dir / "vector"
 dim = 384

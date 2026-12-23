@@ -1,0 +1,29 @@
+=== SYSTEM ===
+Linux cybernet 7.3.0-4-cachyos #1 SMP PREEMPT_DYNAMIC Fri, 23 Oct 2026 15:03:58 +0000 x86_64 GNU/Linux
+
+=== CPU ===
+Architecture:                            x86_64
+CPU(s):                                  12
+On-line CPU(s) list:                     0-11
+Model name:                              AMD Ryzen 5 6600H with Radeon Graphics
+Thread(s) per core:                      2
+Core(s) per socket:                      6
+CPU(s) scaling MHz:                      93%
+CPU max MHz:                             3301.0000
+CPU min MHz:                             412.6250
+NUMA node0 CPU(s):                       0-11
+
+=== MEMORY ===
+               total        used        free      shared  buff/cache   available
+Mem:            14Gi       6.5Gi       3.4Gi       142Mi       5.5Gi       8.4Gi
+Swap:           14Gi       390Mi        14Gi
+
+=== STORAGE ===
+NAME          SIZE TYPE MOUNTPOINT
+loop0        66.8M loop /var/lib/snapd/snap/core24/2124
+loop1        32.5M loop /var/lib/snapd/snap/snapd/28332
+loop2        50.3M loop /var/lib/snapd/snap/snapd/27738
+zram0        14.9G disk [SWAP]
+nvme0n1     476.9G disk 
+├─nvme0n1p1     2G part /boot
+└─nvme0n1p2 474.9G part /var/log
