@@ -36,6 +36,28 @@ Download the latest release binaries (`ctx-daemon`, `ctx-tui`), set up the defau
 curl -fsSL https://raw.githubusercontent.com/hrkDev1/recall/refs/heads/main/install.sh | bash
 ```
 
+> **Note (`full` branch):** I have added more features and stabilized the full launcher, though it was AI-assisted. If you want to test that version, check out the [`full`](https://github.com/hrkDev1/recall/tree/full) branch.
+
+To download and build from the `full` branch only:
+
+```bash
+git clone --branch full --single-branch --depth 1 https://github.com/hrkDev1/recall.git recall-full
+cd recall-full
+
+python -m venv ctx/venv
+ctx/venv/bin/pip install -e .
+
+mkdir -p ~/.ctx
+cp -n config.default.txt ~/.ctx/config.txt
+
+(cd daemon && go build -o ctx-daemon .)
+(cd ui/tui && go build -o ctx-tui .)
+
+mkdir -p ~/.local/bin
+install -m 755 daemon/ctx-daemon ~/.local/bin/ctx-daemon
+install -m 755 ui/tui/ctx-tui ~/.local/bin/ctx-tui
+```
+
 ## Requirements
 
 - Linux (wayland )
